@@ -11,4 +11,4 @@ CREATE TABLE IF NOT EXISTS stock_issue_adjustments (
   CONSTRAINT fk_adjustment_user FOREIGN KEY (adjusted_by) REFERENCES users(id)
 );
 
--- LIFO is supported again; preserve the policy of all existing documents.
+-- Historical adjustments are preserved.

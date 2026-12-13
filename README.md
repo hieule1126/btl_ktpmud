@@ -1,6 +1,6 @@
 # Hệ thống quản lý kho hàng
 
-Ứng dụng web hỗ trợ quản lý sản phẩm và lô hàng, lập phiếu nhập/xuất nhiều dòng, phân quyền nhân viên và quản lý kho, duyệt phiếu và xuất hàng theo FEFO/FIFO/LIFO. Quản lý xem chi tiết trước khi duyệt, ghi lý do từ chối hoặc điều chỉnh lô. Dự án được xây dựng bằng React, Node.js/Express và MySQL.
+KhoSmart quản lý nhập, xuất và tồn kho theo quy trình QT.SX.01 của Công ty TNHH Handan. Dự án sử dụng React, Node.js/Express và MySQL.
 
 ## Cách nhóm chạy dự án
 
@@ -73,17 +73,17 @@ pnpm install
 pnpm dev
 ```
 
-Backend chạy tại `http://localhost:3001`.
+Backend cập nhật cấu trúc database trước khi mở API tại `http://localhost:3001`. Bước này chạy tự động với cả `pnpm dev` và `pnpm start`. Backend thử kết nối lại nếu MySQL đang khởi động.
 
 ### Cập nhật database đã có dữ liệu
 
-Trước khi chạy backend phiên bản này, từ thư mục `server`, chạy:
+Để nâng cấp database riêng mà chưa khởi động backend, chạy lệnh sau trong thư mục `server`.
 
 ```powershell
 pnpm migrate
 ```
 
-Lệnh bổ sung bảng lịch sử điều chỉnh lô, các cột chống tạo trùng và lý do từ chối, đồng thời hỗ trợ đủ FEFO/FIFO/LIFO. Lệnh giữ nguyên dữ liệu và chính sách của phiếu hiện có, có thể chạy lại an toàn. Phiếu từng được phiên bản cũ chuyển từ LIFO sang FIFO sẽ giữ FIFO. Database mới dùng `schema.sql` đã có đầy đủ cấu trúc, không cần khởi tạo lại hoặc xóa volume database cũ. Sau khi nâng cấp, khởi động lại backend và tải lại frontend.
+Migration có thể chạy lại. Phiếu đã ghi sổ giữ nguyên lịch sử và phân bổ. Phiếu đang xử lý giữ FIFO hoặc FEFO đã chọn. Phiếu cũ còn mở dùng phương pháp đã bỏ sẽ chuyển sang tự động. Khi nâng cấp, lịch sử cũ chỉ được khôi phục từ các mốc có thời gian và người xử lý xác định. Tồn từ phiên bản cũ giữ mốc nhập đang có, còn mỗi phiếu nhập ghi sổ sau nâng cấp tạo lượt nhập riêng. Lô cũ chưa có hồ sơ nhập riêng tiếp tục dùng thông tin bảo quản trước đây. Sau khi nâng cấp, khởi động lại backend và tải lại frontend.
 
 ### 3. Chạy frontend
 
@@ -193,29 +193,20 @@ Mỗi thành viên cần được cấp quyền ghi (**Write**) vào repository 
 
 Không đưa `server/.env`, `node_modules` hoặc dữ liệu database cá nhân lên GitHub. Tệp `.env.example` là mẫu cấu hình dùng chung; mỗi người tạo `server/.env` riêng trên máy mình.
 
-## Chức năng và quy tắc nghiệp vụ
+## Nghiệp vụ kho Handan
 
-- Phân quyền quản lý kho và nhân viên kho.
-- Chỉ quản lý kho được duyệt phiếu.
-- Tồn kho tăng khi phiếu nhập được duyệt và giảm khi phiếu xuất được duyệt.
-- Phiếu có từ 1 đến 100 dòng; thêm/xóa dòng trên form. Số lượng phải lớn hơn 0, tối đa 9.999.999.999,99 và tối đa 2 chữ số thập phân; kiểm tra sản phẩm tồn tại và toàn bộ phiếu trước khi lưu/duyệt.
-- Nhập bổ sung lô cũ chỉ khi cùng sản phẩm, mã lô, hạn dùng và vị trí. Cộng số lượng và giữ ngày nhập ban đầu; lô đã hết hạn hoặc thông tin không khớp sẽ bị chặn. Nhiều dòng cùng lô phải khớp thông tin và tổng tồn không vượt giới hạn. Thông tin lô được kiểm tra lại lúc duyệt.
-- Phiếu xuất hỗ trợ FEFO (hết hạn sớm trước, cùng hạn thì nhập trước), FIFO (nhập trước, xuất trước) và LIFO (nhập sau, xuất trước).
-- Hệ thống lọc lô còn hàng, chưa hết hạn trước khi sắp xếp theo chính sách. Lô có hạn dùng đúng hôm nay vẫn được xuất; ngày nghiệp vụ theo `CURDATE()` của MySQL. Phiếu chờ chưa giữ chỗ tồn; tồn và phân bổ được kiểm tra lại trong giao dịch lúc duyệt. Chi tiết hiển thị tồn khả dụng và thiếu hụt từng dòng, tính cả nhiều dòng dùng chung sản phẩm.
-- Quản lý phải mở chi tiết để có mã xác nhận nội dung/phân bổ trước khi duyệt. Từ chối bắt buộc có lý do tối đa 1.000 ký tự; lưu người xử lý và thời điểm.
-- Nút gửi/duyệt được khóa khi xử lý. Mã phiếu dùng UUID và ràng buộc duy nhất; tạo phiếu dùng `requestKey` UUID v4, duy nhất theo người lập và loại phiếu. Gửi lại cùng khóa/nội dung trả về phiếu cũ, dùng cùng khóa cho nội dung khác bị từ chối. Khóa được giữ khi thử lại form chưa thay đổi; mở form mới tạo yêu cầu mới. API tạo phiếu yêu cầu `requestKey`; API duyệt yêu cầu `reviewToken` lấy từ chi tiết, API từ chối yêu cầu `reason`.
-- Duyệt khóa phiếu và tồn kho trong giao dịch; phiếu đã duyệt/từ chối không thể cập nhật tồn lần nữa. Bất kỳ dòng nào lỗi thì hoàn tác toàn phiếu.
-- Chỉ quản lý kho được điều chỉnh lô ở chi tiết phiếu đang chờ duyệt. Nhân viên chỉ xem lô đề xuất.
-- Khi điều chỉnh, phải nhập lý do (tối đa 1.000 ký tự), chọn đúng sản phẩm và phân bổ đủ số lượng từng dòng. Không được dùng lô hết hạn, hết hàng hoặc vượt tồn, kể cả khi nhiều dòng dùng chung lô.
-- Điều chỉnh chỉ được lưu khi phê duyệt thành công, gồm người thực hiện, thời điểm, lý do, phân bổ đề xuất và phân bổ thực tế. Hủy điều chỉnh sẽ dùng lại chính sách đã chọn.
-- Không cho duyệt phiếu xuất nếu lượng tồn không đủ.
-- Trường `minimum_stock` có trong database; giao diện và xử lý cảnh báo tồn kho chưa được phát triển.
+Database mẫu có 10 sản phẩm từ [danh mục Handan](https://handan.com.vn/), mỗi sản phẩm có một lô. Mã HD-001 đến HD-010, đơn vị tính, mức tồn, thông tin lưu kho và dữ liệu lô đều dùng để minh họa. Sản phẩm được lưu trữ (`archived = TRUE`) và các lô tương ứng không hiện trong danh mục, tổng quan tồn kho và báo cáo tồn, nhưng vẫn tra cứu được qua phiếu cũ.
 
-## Kiểm tra luồng nhập, xuất và duyệt
+- **Danh mục sản phẩm.** Mỗi SKU có tên, mô tả, nhóm, đặc tính ESD, đơn vị và mức tồn tối thiểu. Dùng mã riêng nếu hai mặt hàng không thể thay thế cho nhau khi xuất hàng.
+- **Nguồn hàng.** Mỗi phiếu nhập chọn Handan tự sản xuất hoặc nhà cung cấp. Với hàng mua ngoài, nhập tên nhà cung cấp và đính kèm PDF thông tin sản phẩm hoặc giấy tờ pháp lý.
+- **Bảo quản theo lô.** Trên từng dòng nhập, chọn kho khô hoặc nhập dải nhiệt độ, đánh dấu yêu cầu niêm phong và đính kèm PDF nếu bảo quản theo SDS. Mỗi tệp tối đa 5 MB, tổng tối đa 31 MB mỗi phiếu trên giao diện. Các dòng trùng SKU và mã lô trong cùng phiếu phải có cùng yêu cầu bảo quản. Xem hồ sơ tại chi tiết phiếu nhập và tab Lô hàng.
+- **Nhập kho.** Ghi số yêu cầu hoặc chứng từ giao hàng, kê sản phẩm, số lượng, mã lô và yêu cầu bảo quản. Vị trí để trống khi lập phiếu. Sau khi kiểm tra hàng, sức chứa và điều kiện bảo quản, quản lý chỉ định vị trí cho từng dòng và ghi số biên bản. API review nhận locations gồm các cặp itemId và location. Nếu một dòng không đáp ứng, quản lý từ chối toàn phiếu kèm lý do mà không cần nhập vị trí. Thủ kho xác nhận nhập theo phiếu có đủ chữ ký. Phiếu bị từ chối lưu lý do.
+- **Xuất kho.** Ghi số phiếu đề nghị đã duyệt BM.SX.01.02. Quản lý kiểm tra tồn và ghi số phiếu lĩnh BM.SX.01.06. Thủ kho giao theo phiếu xuất BM.SX.01.05 rồi ghi người ký nhận. Phần mềm chỉ cập nhật tồn sau khi ghi nhận thực nhập hoặc thực giao.
+- **Xuất kho.** Mặc định AUTO chọn theo từng sản phẩm. Ưu tiên hạn gần nhất (FEFO), cùng hạn lấy lượt nhập sớm hơn. Lượt không ghi hạn xếp sau theo FIFO. Cùng ngày nhập thì lấy mã lượt nhỏ trước. Có thể chọn FIFO hoặc FEFO cho cả phiếu. Lô đã quá hạn hoặc hết hàng bị loại. Sau khi lập phiếu, mở chi tiết để xem đề xuất. Chỉ trừ tồn khi xác nhận giao, sau khi kiểm tra lại phân bổ. Không sửa tay số lượng từng lô.
+- **Nhập kho.** Quản lý đối chiếu thủ công từng vị trí với yêu cầu bảo quản. Nếu không đáp ứng, chọn từ chối và ghi lý do. Khi bổ sung cùng mã lô, giữ nguyên vị trí và hạn dùng. Mỗi lần nhập tạo lượt riêng.
+- **Lịch sử.** Mở chi tiết phiếu để xem các lần lập, kiểm tra, ghi sổ hoặc từ chối. Mỗi lần thay đổi trạng thái được lưu trong cùng giao dịch với phiếu. Backend tự nâng cấp khi khởi động, gồm bảng document_history và phương thức xuất trên từng dòng. Sao lưu dữ liệu trước khi nâng cấp. Không chạy lại schema.sql trên kho có dữ liệu.
+- **Báo cáo nhập–xuất–tồn.** Chọn kỳ để xem tồn đầu kỳ, lượng nhập, lượng xuất và tồn cuối kỳ theo mã sản phẩm. Các phiếu đã ghi sổ được tính theo ngày nghiệp vụ.
 
-Trong thư mục `server`, chạy `pnpm test` để kiểm tra dữ liệu, phân bổ, quyền quản lý, lý do điều chỉnh và hoàn tác khi lỗi. Có MySQL đang chạy và đã nâng cấp cấu trúc thì chạy thêm `pnpm test:integration`:
+## Kiểm tra
 
-- Kiểm thử điều chỉnh lô dùng giao dịch được hoàn tác trên database đã cấu hình.
-- Kiểm thử vòng đời phiếu tạo database riêng tên `warehouse_qa_<uuid>`, dùng giao dịch thật để kiểm tra gửi trùng, duyệt đồng thời, tranh chấp tồn kho và nhập bổ sung lô; tự xóa database thử khi kết thúc. Tài khoản MySQL chạy bộ kiểm thử cần quyền tạo/xóa database thử. Không thay đổi phiếu hoặc tồn kho nghiệp vụ.
-
-Trong thư mục `client`, chạy `pnpm build` để kiểm tra bản dựng giao diện.
+Trong thư mục `server`, chạy `pnpm test`. Với MySQL đang chạy, dùng `pnpm test:integration` để kiểm tra hai bước xử lý phiếu, phân bổ FIFO/FEFO, lịch sử, hồ sơ PDF, báo cáo và xử lý đồng thời. Trong `client`, chạy `pnpm build` để kiểm tra bản dựng.

@@ -1,8 +1,12 @@
 import { useEffect, useState } from "react";
 import { api } from "./api.js";
 import { cleanText } from "./text.js";
-import DocumentDetail from "./DocumentDetail.jsx";
+import { productGroups, storageTypes } from "./storage.js";
+import { CatalogOptions, ProductEditor, SourceSummary, StorageSummary } from "./ProductClassification.jsx";
+import DocumentDetail, { documentStatuses } from "./DocumentDetail.jsx";
 import DocumentForm from "./DocumentForm.jsx";
+import { StockCard, Counts } from "./StockOperations.jsx";
+import StockReport from "./StockReport.jsx";
 
 function Icon({ name, ...props }) {
   const paths = {
@@ -11,7 +15,9 @@ function Icon({ name, ...props }) {
     batches: "M3 4h18v16H3z M3 10h18 M9 4v6 M15 10v10",
     receipts: "M12 3v12 m-5-5 5 5 5-5 M4 16v5h16v-5",
     issues: "M12 16V4 m-5 5 5-5 5 5 M4 16v5h16v-5",
-    approvals: "M9 3h6v4H9z M9 5H5v16h14V5h-4 M8 14l3 3 5-6",
+    counts: "M9 3h6v4H9z M9 5H5v16h14V5h-4 M8 14l3 3 5-6",
+    card: "M4 4h16v16H4z M4 9h16 M9 9v11 M4 14h16",
+    reports: "M4 20h16 M6 16v-4 M12 16V5 M18 16V9",
     arrow: "M5 12h14 m-5-5 5 5-5 5",
     alert: "m12 3 10 18H2L12 3Z M12 9v5 M12 17h.01",
     logout: "M9 4H4v16h5 M10 12h11 m-4-4 4 4-4 4"
@@ -27,17 +33,20 @@ function Brand({ login = false }) {
 }
 
 const pageMeta = {
-  dashboard: ["Tổng quan kho", "Theo dõi tồn kho và phiếu xử lý hôm nay"],
+  dashboard: ["Tổng quan kho", "Tồn kho và chứng từ cần xử lý"],
   products: ["Sản phẩm", "Danh mục hàng hóa đang quản lý"],
   batches: ["Lô hàng", "Theo dõi vị trí, số lượng và hạn sử dụng"],
-  receipts: ["Phiếu nhập", "Tạo và theo dõi các phiếu nhập kho"],
-  issues: ["Phiếu xuất", "Xuất kho theo FEFO/FIFO/LIFO, điều chỉnh lô có ghi lý do"],
-  approvals: ["Chờ phê duyệt", "Chỉ quản lý kho có quyền phê duyệt phiếu"]
+  receipts: ["Phiếu nhập", "Theo dõi yêu cầu nhập và phiếu nhập kho"],
+  issues: ["Phiếu xuất", "Đề xuất lô xuất theo hạn dùng và ngày nhập"],
+  card: ["Thẻ kho", "Theo dõi từng lần nhập, xuất và số dư theo sản phẩm"],
+  counts: ["Kiểm kê", "Đối chiếu thực tế và sổ kho theo kế hoạch hoặc đơn hàng"],
+  reports: ["Nhập – xuất – tồn", "Theo dõi biến động tồn kho theo kỳ"]
 };
 
 function formatNumber(value) { return new Intl.NumberFormat("vi-VN").format(Number(value || 0)); }
 function formatDate(value) { return value ? new Intl.DateTimeFormat("vi-VN").format(new Date(value)) : "—"; }
-function statusText(status) { return ({ PENDING: "Chờ duyệt", APPROVED: "Đã duyệt", REJECTED: "Đã từ chối" })[status] || status; }
+const isOpenDocument = document => ["PENDING", "READY"].includes(document.status);
+function statusText(status) { return documentStatuses[status] || status; }
 
 export default function App() {
   const [session, setSession] = useState(() => JSON.parse(localStorage.getItem("warehouse_user") || "null"));
@@ -52,6 +61,7 @@ export default function App() {
   const [error, setError] = useState("");
 
   const loadData = async () => {
+    setError("");
     try {
       const [productData, batchData, receiptData, issueData, dashboardData] = await Promise.all([
         api("/catalog/products"), api("/catalog/batches"), api("/warehouse/receipts"), api("/warehouse/issues"), api("/warehouse/dashboard")
@@ -64,6 +74,7 @@ export default function App() {
   const notify = (message) => { setNotice(message); setError(""); window.setTimeout(() => setNotice(""), 3200); };
   const signOut = () => { localStorage.removeItem("warehouse_token"); localStorage.removeItem("warehouse_user"); setSelectedDocument(null); setSession(null); };
   const isManager = session?.role === "WAREHOUSE_MANAGER";
+  const canCreate = isManager || session?.role === "WAREHOUSE_STAFF";
   if (!session) return <Login onLogin={setSession} />;
 
   const openDocument = (kind, id) => { setError(""); setSelectedDocument({ kind, id }); };
@@ -72,25 +83,29 @@ export default function App() {
     await loadData();
     setSelectedDocument(null);
   };
-  const pending = [...receipts.filter(x => x.status === "PENDING").map(x => ({ ...x, kind: "receipts", type: "Nhập" })), ...issues.filter(x => x.status === "PENDING").map(x => ({ ...x, kind: "issues", type: "Xuất" }))];
+  const myStatus = isManager ? "PENDING" : "READY";
+  const pending = [...receipts.filter(isOpenDocument).map(x => ({ ...x, kind: "receipts", type: "Nhập" })), ...issues.filter(isOpenDocument).map(x => ({ ...x, kind: "issues", type: "Xuất" }))];
 
+  const myCount = pending.filter(row => row.status === myStatus).length;
   return <div className="app-shell">
     <aside className="sidebar">
       <Brand />
       <div className="workspace-label">KHÔNG GIAN LÀM VIỆC</div>
-      <nav aria-label="Điều hướng chính">{Object.keys(pageMeta).map(key => <button key={key} title={pageMeta[key][0]} aria-current={page === key ? "page" : undefined} className={page === key ? "nav-item active" : "nav-item"} onClick={() => { setPage(key); setSelectedDocument(null); }}><Icon name={key} /><span className="nav-label">{key === "dashboard" ? "Tổng quan" : pageMeta[key][0]}</span>{key === "approvals" && pending.length > 0 && <b>{pending.length}</b>}</button>)}</nav>
+      <nav aria-label="Điều hướng chính">{Object.keys(pageMeta).map(key => <button key={key} title={pageMeta[key][0]} aria-current={page === key ? "page" : undefined} className={page === key ? "nav-item active" : "nav-item"} onClick={() => { setPage(key); setSelectedDocument(null); }}><Icon name={key} /><span className="nav-label">{key === "dashboard" ? "Tổng quan" : pageMeta[key][0]}</span>{key === "dashboard" && myCount > 0 && <b>{myCount}</b>}</button>)}</nav>
       <div className="sidebar-foot"><div className="user-avatar">{session.name.slice(0, 1)}</div><div><strong>{session.name}</strong><small>{isManager ? "Quản lý kho" : "Nhân viên kho"}</small></div><button className="logout" title="Đăng xuất" aria-label="Đăng xuất" onClick={signOut}><Icon name="logout" /></button></div>
     </aside>
     <main className="main-content">
       <header><div><p className="eyebrow">KHOSMART / QUẢN LÝ KHO</p><h1>{pageMeta[page][0]}</h1><p className="subtitle">{pageMeta[page][1]}</p></div><div className="today">{new Intl.DateTimeFormat("vi-VN", { day: "2-digit", month: "long", year: "numeric" }).format(new Date())}</div></header>
       {notice && <div className="toast success">✓ {notice}</div>}{error && <div className="toast error">! {error}</div>}
+      {page === "card" && <div hidden={Boolean(selectedDocument)}><StockCard products={products} onOpen={openDocument} /></div>}
       {selectedDocument ? <DocumentDetail key={`${selectedDocument.kind}-${selectedDocument.id}`} {...selectedDocument} isManager={isManager} onBack={() => setSelectedDocument(null)} onDone={onDocumentDone} /> : <>
-      {page === "dashboard" && <Dashboard data={dashboard} pending={pending} setPage={setPage} onOpen={openDocument} />}
-      {page === "products" && <Products products={products} canEdit={isManager} reload={loadData} notify={notify} setError={setError} />}
+      {page === "dashboard" && <Dashboard myStatus={myStatus} myCount={myCount} reload={loadData} data={dashboard} pending={pending} products={products} onOpen={openDocument} />}
+      {page === "products" && <Products products={products} canEdit={isManager} reload={loadData} notify={notify} />}
       {page === "batches" && <Batches batches={batches} />}
-      {page === "receipts" && <Documents type="receipt" documents={receipts} products={products} reload={loadData} notify={notify} setError={setError} onOpen={openDocument} />}
-      {page === "issues" && <Documents type="issue" documents={issues} products={products} reload={loadData} notify={notify} setError={setError} onOpen={openDocument} />}
-      {page === "approvals" && <Approvals items={pending} isManager={isManager} onOpen={openDocument} />}
+      {page === "receipts" && <Documents canCreate={canCreate} type="receipt" documents={receipts} products={products} reload={loadData} notify={notify} setError={setError} onOpen={openDocument} />}
+      {page === "issues" && <Documents canCreate={canCreate} type="issue" documents={issues} products={products} reload={loadData} notify={notify} setError={setError} onOpen={openDocument} />}
+      {page === "counts" && <Counts products={products} isManager={isManager} notify={notify} />}
+      {page === "reports" && <StockReport />}
       </>}
     </main>
   </div>;
@@ -102,90 +117,56 @@ function Login({ onLogin }) {
   return <div className="login-page"><div className="login-card"><Brand login /><p>Phần mềm quản lý kho hàng</p><h1>Chào mừng trở lại</h1><form onSubmit={submit}><label>Email<input type="email" value={email} onChange={e => setEmail(e.target.value)} required /></label><label>Mật khẩu<input type="password" value={password} onChange={e => setPassword(e.target.value)} required /></label>{error && <div className="form-error">{error}</div>}<button className="primary full" disabled={loading}>{loading ? "Đang đăng nhập..." : "Đăng nhập"}</button></form><small>Tài khoản mẫu đã được điền sẵn.</small></div></div>;
 }
 
-function Dashboard({ data, pending, setPage, onOpen }) {
+function Dashboard({ myStatus, myCount, reload, data, pending, products, onOpen }) {
+  const low = products.filter(p => Number(p.current_stock) <= Number(p.minimum_stock));
+  const [filter,setFilter] = useState("ALL");
+  const queue = pending.filter(row => filter === "ALL" || row.status === filter)
+    .sort((a,b) => Number(b.status === myStatus) - Number(a.status === myStatus)
+      || new Date(b.created_at) - new Date(a.created_at));
   const cards = [
-    { label: "Sản phẩm", value: data?.summary.product_count, icon: "◫", color: "blue", trend: "Trong danh mục quản lý" },
-    { label: "Lô hàng đang có", value: data?.summary.batch_count, icon: "▤", color: "orange", trend: "Ổn định" },
-    { label: "Tổng đơn vị tồn", value: data?.summary.item_count, icon: "▦", color: "green", trend: "Số lượng tồn kho hiện tại" },
-    { label: "Phiếu chờ duyệt", value: data?.summary.pending_count, icon: "✓", color: "purple", trend: "Cần xử lý ngay" }
+    ["Sản phẩm", data?.summary.product_count, "blue", "Trong danh mục", "products"],
+    ["Lô còn hàng", data?.summary.batch_count, "orange", "Theo mã lô và sản phẩm", "batches"],
+    ["Tồn thấp", low.length, "green", "Bằng hoặc dưới mức tối thiểu", "alert"],
+    [myStatus === "PENDING" ? "Chờ bạn kiểm tra" : "Chờ bạn giao nhận", myCount, "purple", "Trong " + pending.length + " phiếu đang xử lý", "counts"]
   ];
-
-  return (
-    <>
-      <section className="hero">
-        <div>
-          <span className="hero-badge">VẬN HÀNH ỔN ĐỊNH</span>
-          <h2>Kho của bạn đang được<br/>kiểm soát tốt.</h2>
-          <p>Theo dõi tập trung, xử lý chính xác và ra quyết định nhanh hơn mỗi ngày.</p>
-          <button onClick={() => setPage("approvals")}>Xem phiếu cần xử lý <span>→</span></button>
-        </div>
-        <div className="hero-shape">
-          <div className="box one"/>
-          <div className="box two"/>
-          <div className="box three"/>
-          <span>▦</span>
-        </div>
-      </section>
-
-      <section className="stats">
-        {cards.map(card => (
-          <article className="stat-card" key={card.label}>
-            <div className={`stat-icon ${card.color}`}>{card.icon}</div>
-            <p>{card.label}</p>
-            <strong>{formatNumber(card.value)}</strong>
-            <small className="stat-trend">{card.trend}</small>
-          </article>
-        ))}
-      </section>
-
-      <section className="pending-section">
-        <div className="panel">
-          <div className="panel-head">
-            <div>
-              <h3>Phiếu cần xử lý</h3>
-              <p>Các chứng từ mới nhất đang chờ quyết định</p>
-            </div>
-            <button className="text-button" onClick={() => setPage("approvals")}>Xem tất cả</button>
-          </div>
-          {pending.length ? (
-            <div className="activity-list">
-              {pending.slice(0, 4).map(item => (
-                <div className="activity" key={`${item.kind}-${item.id}`}>
-                  <span className={`activity-icon ${item.kind}`}>{item.kind === "receipts" ? "↓" : "↑"}</span>
-                  <div>
-                    <button className="document-link" onClick={() => onOpen(item.kind, item.id)}>{item.code}</button>
-                    <small>Phiếu {item.type.toLowerCase()} · {formatDate(item.created_at)}</small>
-                  </div>
-                  <span className="status pending">Chờ duyệt</span>
-                </div>
-              ))}
-            </div>
-          ) : (
-            <Empty text="Không có phiếu nào đang chờ duyệt." />
-          )}
-        </div>
-
-      </section>
-    </>
-  );
+  return <>
+    <section className="stats">{cards.map(([name,value,color,note,icon]) => <article className="stat-card" key={name}>
+      <div className={`stat-icon ${color}`}><Icon name={icon}/></div>
+      <p>{name}</p><strong>{formatNumber(value)}</strong><small>{note}</small>
+    </article>)}</section>
+    <section className="panel table-panel ops">
+      <div className="panel-head"><h3>Phiếu cần xử lý</h3>
+        <div className="ops-controls"><button className="secondary" onClick={reload}>Tải lại</button>
+        <select aria-label="Lọc phiếu" value={filter} onChange={e=>setFilter(e.target.value)}>
+          <option value="ALL">Tất cả</option><option value="PENDING">Chờ kiểm tra</option><option value="READY">Chờ giao nhận</option>
+        </select></div>
+      </div>
+      {!queue.length ? <Empty text="Không có phiếu phù hợp."/> :
+        <div className="table-scroll queue"><table><thead><tr><th>Mã</th><th>Loại</th><th>Người lập</th><th>Ngày tạo</th><th>Trạng thái</th></tr></thead>
+        <tbody>{queue.map(row => <tr key={row.kind+row.id}>
+          <td><button className="document-link" onClick={()=>onOpen(row.kind,row.id)}>{row.code}</button></td>
+          <td>{row.type}</td><td>{row.creator_name}</td><td>{formatDate(row.created_at)}</td>
+          <td><span className={`status ${row.status.toLowerCase()}`}>{row.status==="PENDING" ? "Chờ kiểm tra" : row.kind==="receipts" ? "Chờ thực nhập" : "Chờ giao hàng"}</span></td>
+        </tr>)}</tbody></table></div>}
+    </section>
+    {low.length>0 && <section className="panel table-panel ops"><div className="panel-head"><h3>Sản phẩm cần bổ sung</h3></div>
+      <div className="table-scroll queue"><table><thead><tr><th>Sản phẩm</th><th>Đơn vị</th><th>Hiện có</th><th>Mức tối thiểu</th></tr></thead>
+      <tbody>{low.map(p=><tr key={p.id}><td>{p.sku} · {p.name}</td><td>{cleanText(p.unit)}</td><td>{formatNumber(p.current_stock)}</td><td>{formatNumber(p.minimum_stock)}</td></tr>)}</tbody></table></div>
+    </section>}
+  </>;
 }
 
-function Products({ products, canEdit, reload, notify, setError }) {
-  const [showForm, setShowForm] = useState(false);
-  const [form, setForm] = useState({ sku: "", name: "", unit: "cái", minimumStock: 0 });
+function Products({ products, canEdit, reload, notify }) {
+  const [editor, setEditor] = useState(null);
+  const [group, setGroup] = useState("ALL");
 
-  const submit = async e => {
-    e.preventDefault();
-    try {
-      const result = await api("/catalog/products", { method: "POST", body: JSON.stringify({ ...form, unit: cleanText(form.unit) }) });
-      notify(result.message);
-      setShowForm(false);
-      setForm({ sku: "", name: "", unit: "cái", minimumStock: 0 });
-      await reload();
-    } catch (err) {
-      setError(err.message);
-    }
-  };
+  const visibleProducts = products.filter(p => group === "ALL" || (p.product_group || "UNASSIGNED") === group);
+
+  async function saved(message) {
+    setEditor(null);
+    notify(message);
+    await reload();
+  }
 
   return (
     <section className="panel table-panel">
@@ -194,40 +175,39 @@ function Products({ products, canEdit, reload, notify, setError }) {
           <h3>Danh mục sản phẩm</h3>
           <p>{products.length} sản phẩm đang được theo dõi</p>
         </div>
-        {canEdit && <button className="primary" onClick={() => setShowForm(true)}>+ Thêm sản phẩm</button>}
+        {canEdit && <button className="primary" disabled={Boolean(editor)} onClick={() => setEditor({})}>+ Thêm sản phẩm</button>}
       </div>
 
-      {showForm && (
-        <form className="inline-form" onSubmit={submit}>
-          <input placeholder="Mã sản phẩm" value={form.sku} onChange={e => setForm({ ...form, sku: e.target.value })} required/>
-          <input placeholder="Tên sản phẩm" value={form.name} onChange={e => setForm({ ...form, name: e.target.value })} required/>
-          <input aria-label="Đơn vị tính" placeholder="Đơn vị tính" value={form.unit} onChange={e => setForm({ ...form, unit: e.target.value })}/>
-          <input type="number" min="0" placeholder="Tồn tối thiểu" value={form.minimumStock} onChange={e => setForm({ ...form, minimumStock: e.target.value })}/>
-          <button className="primary">Lưu</button>
-          <button type="button" className="secondary" onClick={() => setShowForm(false)}>Hủy</button>
-        </form>
-      )}
+      {editor && <ProductEditor product={editor.product} onSaved={saved} onCancel={() => setEditor(null)} />}
 
+      <div className="catalog-filters">
+        <label>Lọc theo nhóm sản phẩm<select aria-label="Lọc theo nhóm sản phẩm" value={group} onChange={e => setGroup(e.target.value)}>
+          <option value="ALL">Tất cả nhóm</option><CatalogOptions labels={productGroups} /><option value="UNASSIGNED">Chưa phân nhóm</option>
+        </select></label>
+      </div>
       <div className="table-scroll">
         <table>
           <thead>
             <tr>
               <th>Mã SP</th>
               <th>Tên sản phẩm</th>
+              <th>Nhóm sản phẩm</th>
               <th>Đơn vị tính</th>
               <th>Tồn hiện có</th>
               <th>Mức tối thiểu</th>
               <th>Trạng thái</th>
+              {canEdit && <th>Thao tác</th>}
             </tr>
           </thead>
           <tbody>
-            {products.map(p => {
-              // Tự động kiểm tra nếu tồn kho <= mức tối thiểu thì báo "Sắp hết hàng"
+            {!visibleProducts.length && <tr><td colSpan={canEdit ? 8 : 7} className="empty">Không có sản phẩm phù hợp.</td></tr>}
+            {visibleProducts.map(p => {
               const isLow = Number(p.current_stock) <= Number(p.minimum_stock);
               return (
                 <tr key={p.id}>
                   <td><code>{p.sku}</code></td>
-                  <td><strong>{p.name}</strong></td>
+                  <td><strong>{p.name}</strong>{p.description && <small className="inline-small">{p.description}</small>}{p.is_esd ? <small className="inline-small">ESD</small> : null}</td>
+                  <td>{productGroups[p.product_group] || "Chưa phân nhóm"}</td>
                   <td>{cleanText(p.unit)}</td>
                   <td className="strong-number">{formatNumber(p.current_stock)}</td>
                   <td>{formatNumber(p.minimum_stock)}</td>
@@ -236,6 +216,7 @@ function Products({ products, canEdit, reload, notify, setError }) {
                       {Number(p.current_stock) === 0 ? "Hết hàng" : isLow ? "Tồn kho thấp" : "Đủ hàng"}
                     </span>
                   </td>
+                  {canEdit && <td><button className="secondary" aria-label={`Sửa phân loại ${p.sku}`} disabled={Boolean(editor)} onClick={() => setEditor({ product: p })}>Sửa phân loại</button></td>}
                 </tr>
               );
             })}
@@ -246,29 +227,52 @@ function Products({ products, canEdit, reload, notify, setError }) {
   );
 }
 
-function Batches({ batches }) { return <section className="panel table-panel"><div className="panel-head"><div><h3>Tất cả lô hàng</h3><p>Danh sách được sắp theo hạn sử dụng gần nhất</p></div><span className="count-label">{batches.length} lô hàng</span></div><div className="table-scroll"><table><thead><tr><th>Mã lô</th><th>Sản phẩm</th><th>Vị trí</th><th>Hạn sử dụng</th><th>Ngày nhập</th><th>Số lượng</th></tr></thead><tbody>{batches.map(b => <tr key={b.id}><td><code>{b.batch_code}</code></td><td><strong>{b.product_name}</strong><small className="inline-small">{b.sku}</small></td><td><span className="location">{b.location}</span></td><td>{formatDate(b.expiry_date)}</td><td>{formatDate(b.received_at)}</td><td className="strong-number">{formatNumber(b.quantity)} <span className="quantity-unit">{cleanText(b.unit)}</span></td></tr>)}</tbody></table></div></section>; }
-
-function Documents({ type, documents, products, reload, notify, setError, onOpen }) {
-  const [showForm, setShowForm] = useState(false);
-  const isReceipt = type === "receipt";
-  return <section className="panel table-panel"><div className="panel-head"><div><h3>{isReceipt ? "Danh sách phiếu nhập" : "Danh sách phiếu xuất"}</h3><p>{isReceipt ? "Hàng chỉ được cộng vào kho sau khi phê duyệt" : "Hàng chỉ được trừ khỏi kho sau khi phê duyệt"}</p></div><button className="primary" onClick={() => setShowForm(true)}>+ Tạo phiếu {isReceipt ? "nhập" : "xuất"}</button></div>{showForm && <DocumentForm isReceipt={isReceipt} products={products} onCancel={() => setShowForm(false)} onSaved={async result => {
-    notify(result.message); setShowForm(false);
-    try { await reload(); } catch (error) { setError(error.message); }
-  }} />}<div className="table-scroll"><table><thead><tr><th>Mã phiếu</th><th>{isReceipt ? "Nhà cung cấp" : "Bộ phận yêu cầu"}</th>{!isReceipt && <th>Chính sách</th>}<th>Người lập</th><th>Ngày tạo</th><th>Dòng hàng</th><th>Trạng thái</th></tr></thead><tbody>{documents.map(d => <tr key={d.id}><td><button className="document-link" onClick={() => onOpen(isReceipt ? "receipts" : "issues", d.id)}>{d.code}</button></td><td>{isReceipt ? d.supplier : d.requested_by}</td>{!isReceipt && <td><span className="strategy">{d.strategy}</span></td>}<td>{d.creator_name}</td><td>{formatDate(d.created_at)}</td><td>{d.item_lines}</td><td><span className={`status ${d.status.toLowerCase()}`}>{statusText(d.status)}</span></td></tr>)}</tbody></table>{!documents.length && <Empty text="Chưa có phiếu nào." />}</div></section>;
-}
-
-function Approvals({ items, isManager, onOpen }) {
+function Batches({ batches }) {
+  const [storage, setStorage] = useState("ALL");
+  const visible = batches.filter(b => storage === "ALL" || b.storage_type === storage ||
+    (storage === "PENDING" && b.storage_pending));
   return <section className="panel table-panel">
-    <div className="panel-head"><div><h3>Danh sách chờ phê duyệt</h3><p>{isManager ? "Bấm mã phiếu để kiểm tra các dòng hàng trước khi duyệt hoặc từ chối" : "Bấm mã phiếu để xem chi tiết; chỉ quản lý kho có quyền phê duyệt"}</p></div><span className="pending-count">{items.length} phiếu</span></div>
-    {items.length ? <div className="approval-list">{items.map(item => <article className="approval-card" key={`${item.kind}-${item.id}`}>
-      <div className={`approval-type ${item.kind}`}>{item.kind === "receipts" ? "↓" : "↑"}</div>
-      <div className="approval-content"><div>
-        <span className="status pending">{item.kind === "receipts" ? "PHIẾU NHẬP" : "PHIẾU XUẤT"}</span>
-        <h3><button className="document-link" onClick={() => onOpen(item.kind, item.id)}>{item.code}</button></h3>
-        <p>Người lập: <strong>{item.creator_name}</strong> · {formatDate(item.created_at)} · {item.item_lines} dòng hàng</p>
-      </div><button className="secondary" onClick={() => onOpen(item.kind, item.id)}>Xem chi tiết</button></div>
-    </article>)}</div> : <Empty text="Tất cả phiếu đã được xử lý." />}
+    <div className="panel-head">
+      <div><h3>Lô hàng</h3><p>Theo thứ tự nhập kho</p></div>
+      <span className="count-label">{visible.length} lượt nhập</span>
+    </div>
+    <div className="catalog-filters">
+      <label>Lọc theo bảo quản<select value={storage} onChange={e => setStorage(e.target.value)}>
+        <option value="ALL">Tất cả chế độ</option><CatalogOptions labels={storageTypes} />
+        <option value="PENDING">Chờ xác minh</option>
+      </select></label>
+    </div>
+    <div className="table-scroll"><table>
+      <thead><tr><th>Mã lô</th><th>Lượt nhập</th><th>Sản phẩm</th><th>Nguồn hàng</th>
+        <th>Yêu cầu bảo quản</th><th>Vị trí</th><th>Hạn sử dụng</th><th>Ngày nhập</th><th>Số lượng</th></tr></thead>
+      <tbody>{visible.map(b => <tr key={b.id}>
+        <td><code>{b.batch_code}</code></td>
+        <td>#{b.id}{b.receipt_code && <small className="inline-small">{b.receipt_code}</small>}</td>
+        <td><strong>{b.product_name}</strong><small className="inline-small">{b.sku}</small></td>
+        <td><SourceSummary product={b} /></td><td><StorageSummary product={b} /></td>
+        <td><span className="location">{b.location}</span></td>
+        <td>{formatDate(b.expiry_date)}</td><td>{formatDate(b.received_at)}</td>
+        <td className="strong-number">{formatNumber(b.quantity)} <span className="quantity-unit">{cleanText(b.unit)}</span></td>
+      </tr>)}</tbody>
+    </table>{!visible.length && <Empty text="Không có lô hàng phù hợp." />}</div>
   </section>;
 }
+
+function Documents({ canCreate, type, documents, products, reload, notify, setError, onOpen }) {
+  const [showForm, setShowForm] = useState(false);
+  const isReceipt = type === "receipt";
+  const [status, setStatus] = useState("ALL");
+  const filtered = documents.filter(d => status === "ALL" || d.status === status);
+  return <section className="panel table-panel"><div className="panel-head"><div><h3>{isReceipt ? "Yêu cầu và phiếu nhập" : "Đề nghị và phiếu xuất"}</h3><p>{isReceipt ? "Tồn tăng khi thủ kho ghi nhận đã nhập" : "Tồn giảm khi thủ kho ghi nhận đã giao"}</p></div>
+    <div className="ops-controls"><select value={status} aria-label="Lọc trạng thái" onChange={e=>setStatus(e.target.value)}>
+      <option value="ALL">Mọi trạng thái</option>{Object.entries(documentStatuses).map(([k,v])=><option key={k} value={k}>{v}</option>)}
+    </select>
+    {canCreate && <button className="primary" disabled={showForm} onClick={() => setShowForm(true)}>+ {isReceipt ? "Yêu cầu nhập" : "Đề nghị xuất"}</button>}</div></div>{showForm && <DocumentForm isReceipt={isReceipt} products={products} onCancel={() => setShowForm(false)} onSaved={async result => {
+    notify(result.message); setShowForm(false); setStatus("ALL");
+    if (!isReceipt && result.id) onOpen("issues", result.id);
+    try { await reload(); } catch (error) { setError(error.message); }
+  }} />}<div className="table-scroll"><table><thead><tr><th>Mã yêu cầu / phiếu</th><th>{isReceipt ? "Đơn vị giao hàng / sản xuất" : "Bộ phận yêu cầu"}</th><th>Người lập</th><th>Ngày tạo</th><th>Dòng hàng</th><th>Trạng thái</th></tr></thead><tbody>{filtered.map(d => <tr key={d.id}><td><button className="document-link" onClick={() => onOpen(isReceipt ? "receipts" : "issues", d.id)}>{d.code}</button></td><td>{isReceipt ? d.supplier : d.requested_by}</td><td>{d.creator_name}</td><td>{formatDate(d.created_at)}</td><td>{d.item_lines}</td><td><span className={`status ${d.status.toLowerCase()}`}>{d.status === "READY" ? (isReceipt ? "Chờ thực nhập" : "Chờ giao hàng") : statusText(d.status)}</span></td></tr>)}</tbody></table>{!filtered.length && <Empty text="Không có phiếu phù hợp." />}</div></section>;
+}
+
 function Empty({ text }) { return <div className="empty"><span>□</span><p>{text}</p></div>; }
 
