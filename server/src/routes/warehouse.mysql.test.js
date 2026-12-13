@@ -4,7 +4,7 @@ import router from "./warehouse.js";
 import { db } from "../db.js";
 
 // Optional integration check: all test rows and stock changes are rolled back.
-test("MySQL: adjusted approval persists its audit and exactly deducts the selected lots", async t => {
+test("MySQL: FIFO records the oldest eligible inventory only after handover", async t => {
   const conn = await db.getConnection();
   try {
     await conn.beginTransaction();
@@ -17,8 +17,8 @@ test("MySQL: adjusted approval persists its audit and exactly deducts the select
         VALUES (?, ?, 10, DATE_ADD(CURDATE(), INTERVAL ? DAY), 'QA', CURDATE())`, [product.insertId, code, days]);
       ids.push(batch.insertId);
     }
-    const [issue] = await conn.query("INSERT INTO stock_issues (code, strategy, created_by) VALUES (?, 'FEFO', ?)", [`QA-${Date.now()}`, user.insertId]);
-    const [item] = await conn.query("INSERT INTO stock_issue_items (issue_id, product_id, quantity) VALUES (?, ?, 5)", [issue.insertId, product.insertId]);
+    const [issue] = await conn.query("INSERT INTO stock_issues (code, reference_code, created_by) VALUES (?, 'YC-QA', ?)", [`QA-${Date.now()}`, user.insertId]);
+    await conn.query("INSERT INTO stock_issue_items (issue_id, product_id, quantity) VALUES (?, ?, 5)", [issue.insertId, product.insertId]);
     t.mock.method(db, "getConnection", async () => ({
       query: conn.query.bind(conn),
       beginTransaction: () => conn.query("SAVEPOINT route_check"),
@@ -38,20 +38,21 @@ test("MySQL: adjusted approval persists its audit and exactly deducts the select
     const detail = await call("/:kind/:id", "get");
     assert.equal(detail.items[0].available_batches.length, 2);
     assert.equal(detail.items[0].allocations[0].batch_id, ids[0]);
+    await call("/issues/:id/review", "post", {
+      reviewToken: detail.review_token, confirmed: true, checkReference: "LL-QA"
+    });
+    const ready = await call("/:kind/:id", "get");
+    assert.equal(ready.status, "READY");
+    assert.equal(ready.items[0].available_quantity, 20);
     await call("/issues/:id/approve", "post", {
-      reviewToken: detail.review_token,
-      adjustment: { reason: "Kiểm thử SQL trong giao dịch hoàn tác", items: [
-        { itemId: item.insertId, allocations: [{ batchId: ids[0], quantity: 1.25 }, { batchId: ids[1], quantity: 3.75 }] }
-      ] }
+      reviewToken: ready.review_token, confirmed: true, receiver: "Người nhận QA"
     });
     const approved = await call("/:kind/:id", "get");
     assert.equal(approved.status, "APPROVED");
-    assert.equal(approved.adjustment.adjusted_by_name, "QA rollback");
-    assert.ok(approved.adjustment.adjusted_at);
-    assert.equal(approved.adjustment.suggested_allocations[0].allocations[0].quantity, 5);
-    assert.deepEqual(approved.items[0].allocations.map(row => Number(row.quantity)), [1.25, 3.75]);
+    assert.equal(approved.receiver_name, "Người nhận QA");
+    assert.deepEqual(approved.items[0].allocations.map(row => [row.batch_id, Number(row.quantity)]), [[ids[0], 5]]);
     const [stock] = await conn.query("SELECT quantity FROM batches WHERE product_id = ? ORDER BY id", [product.insertId]);
-    assert.deepEqual(stock.map(row => Number(row.quantity)), [8.75, 6.25]);
+    assert.deepEqual(stock.map(row => Number(row.quantity)), [5, 10]);
   } finally {
     await conn.rollback();
     conn.release();

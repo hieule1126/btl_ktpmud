@@ -1,4 +1,7 @@
-import "dotenv/config";
+import { fileURLToPath } from "node:url";
+import { config as loadEnv } from "dotenv";
+
+loadEnv({ path: fileURLToPath(new URL("../.env", import.meta.url)) });
 
 export const config = {
   port: Number(process.env.PORT || 3001),

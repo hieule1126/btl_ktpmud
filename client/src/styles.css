@@ -86,7 +86,10 @@
 .line-quantities { display: flex; flex-wrap: wrap; gap: 10px 24px; font-size: 13px; margin-bottom: 16px; }
 .shortage { color: #b63f52; }
 .allocation-label { color: #607184; font-size: 12px; margin-bottom: 5px; }
-.detail-decision { display: flex; align-items: center; justify-content: space-between; gap: 20px; border-top: 1px solid #e3e9ef; padding-top: 20px; margin-top: 24px; }
+.detail-decision { display: grid; justify-items: start; gap: 14px; border-top: 1px solid #e3e9ef; padding-top: 20px; margin-top: 24px; }
+.detail-decision > .form-grid { width: 100%; }
+.detail-decision > label:has(textarea) { width: min(100%, 650px); }
+.status.ready { background: #e5f2fc; color: #1d557c; }
 .detail-decision p { font-size: 13px; color: #607184; margin: 0; line-height: 1.6; }
 .detail-decision .approval-actions { flex-shrink: 0; }
 button:disabled { cursor: not-allowed; opacity: .55; }
@@ -112,3 +115,73 @@ button:focus-visible { outline: 2px solid #318b75; outline-offset: 3px; }
   .nav-item b { position: absolute; top: 2px; right: 0; }
 }
 .document-fields{border:0;padding:0;margin:0;min-width:0}.document-line{border:1px solid #dce4eb;border-radius:8px;padding:16px;margin:16px 0;min-width:0}.document-line legend{font-size:13px;font-weight:700;color:#294354}.document-line>.secondary{margin-top:12px}.document-rule{font-size:12px;line-height:1.6;color:#607184;margin:16px 0}.document-fields input,.document-fields select{width:100%;min-width:0}.detail-decision textarea{width:100%;border:1px solid #dce4eb;border-radius:6px;padding:10px;font:inherit;resize:vertical}.detail-decision .approval-actions{margin-top:12px}button:disabled{opacity:.55;cursor:not-allowed}
+
+.catalog-filters { display: flex; flex-wrap: wrap; align-items: flex-end; gap: 12px; margin-bottom: 16px; }
+.catalog-check { display: flex; align-items: center; gap: 8px; min-height: 36px; }
+.catalog-check input[type="checkbox"] { width: 16px; height: 16px; margin: 0; accent-color: #318b75; }
+.product-editor .form-grid { grid-template-columns: repeat(auto-fit, minmax(min(100%, 180px), 1fr)); }
+.document-fields label { min-width: 0; }
+.document-fields .catalog-check input { flex-shrink: 0; }
+.document-fields .form-grid { grid-template-columns: repeat(auto-fit, minmax(min(100%, 240px), 1fr)); }
+.document-fields .form-grid .wide { grid-column: 1 / -1; }
+.product-verification { margin-top: 8px; }
+.storage-summary { display: grid; gap: 4px; justify-items: start; min-width: 155px; white-space: normal; }
+.storage-summary small, .receipt-storage > span { color: #607184; font-size: 11px; }
+.sds-attachment { display: grid; justify-items: start; gap: 3px; max-width: 235px; }
+.sds-attachment small, .sds-file-input small { overflow-wrap: anywhere; }
+.receipt-location { min-width: 0; }
+.receipt-storage { margin-top: 8px; padding: 8px 10px; border: 1px solid #dfe8e8; border-radius: 6px; background: #fff; }
+.receipt-storage > span { display: block; margin-bottom: 5px; }
+.receipt-storage .storage-summary { min-width: 0; font-size: 12px; }
+
+.document-log ol { list-style: none; margin: 8px 0 16px 8px; padding: 0; border-left: 2px solid #c7dedb; }
+.document-log li { position: relative; display: grid; gap: 4px; padding: 0 12px 16px 18px; font-size: 14px; overflow-wrap: anywhere; }
+.document-log li::before { content: ""; position: absolute; left: -6px; top: 4px; width: 10px; height: 10px; background: #087d75; border-radius: 50%; }
+.document-log li:last-child { padding-bottom: 0; }
+.document-log li span { color: #516172; font-size: 13px; }
+.document-log li p { margin: 2px 0; color: #962c21; }
+.issue-detail-item .allocation-rule { color: #10645e; margin: 6px 0; font-size: 14px; font-weight: 600; }
+
+.document-detail .receipt-location { min-width: 144px; max-width: 220px; padding: 8px 10px; border: 1px solid #98b3bf; border-radius: 6px; }
+
+.sidebar nav { overflow-y: auto; min-height: 0; }
+.sidebar-foot small { display: block; line-height: 1.45; }
+.queue { max-height: 360px; overflow: auto; }
+.queue th { position: sticky; top: 0; background: #f6f8fb; z-index: 1; }
+.ops .panel-head, .ops-controls { display: flex; flex-wrap: wrap; gap: 10px; }
+.ops label { display: grid; gap: 6px; font-size: 13px; color: #475569; }
+.ops .catalog-filters label:first-child { flex: 1; min-width: min(240px,100%); }
+.ops :is(input:not([type=checkbox]),select,textarea), .panel-head select {
+  padding: 9px 10px; max-width: 100%; min-width: 0; border: 1px solid #d5deea; border-radius: 7px;
+  background: white; color: #24364c; font: inherit; font-size: 13px;
+}
+.ops input[type=number] { width: 100px; }
+.ops td { font-variant-numeric: tabular-nums; }
+.ops td:last-child { white-space: normal; min-width: 125px; overflow-wrap: anywhere; }
+.ops textarea { resize: vertical; min-height: 78px; }
+.ops-products { display: grid; gap: 10px; max-height: 260px; overflow-y: auto; }
+.ops-products label { display: flex; align-items: center; }
+.ops-footer { margin-top: 18px; display: grid; gap: 12px; overflow-wrap: anywhere; }
+.ops-footer button { justify-self: end; }
+.ops .count-table input[type=number] { width: 85px; }
+.ops .count-table td:first-child { min-width: 125px; white-space: normal; }
+.ops .count-table td:last-child input { width: 100%; min-width: 105px; }
+.ops .count-history { min-width: 0; padding: 12px; border: 1px solid #dbe4ee; border-radius: 8px; }
+.ops .count-history summary { cursor: pointer; color: #334155; font-weight: 600; }
+.ops .count-history p { margin: 12px 0; }
+.ops .ops-diff { font-weight: 600; color: #a24213; }
+@media (min-width: 641px) and (max-width: 980px) {
+  .sidebar-foot { flex-direction: column; }
+  .sidebar-foot .logout { display: flex; margin: 0; }
+}
+@media (max-width: 640px) {
+  .app-shell { display: block; }
+  .sidebar { display: flex; position: static; width: 100%; padding: 8px; flex-direction: row; }
+  .sidebar :is(.brand,.workspace-label,.user-avatar), .sidebar-foot > div { display: none; }
+  .sidebar nav { display: flex; flex-direction: row; overflow-x: auto; flex: 1; }
+  .sidebar .nav-item { flex: 0 0 auto; padding: 10px; font-size: 13px; gap: 6px; white-space: nowrap; }
+  .sidebar-foot { margin: 0; padding: 0 6px; border: 0; }
+  .sidebar-foot .logout { display: flex; margin: 0; }
+  .ops.table-panel { padding: 14px; }
+  .ops .catalog-filters label { width: 100%; }
+}

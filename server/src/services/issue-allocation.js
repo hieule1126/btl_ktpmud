@@ -3,30 +3,33 @@ import { normalizeItems } from "./document-validation.js";
 
 export function allocationReviewToken(items) {
   return createHash("sha256").update(JSON.stringify(items.map(item => ({
-    id: item.id, quantity: item.quantity, allocations: item.allocations, available_batches: item.available_batches
+    id: item.id, method: item.allocation_method, quantity: item.quantity, allocations: item.allocations, available_batches: item.available_batches
   })))).digest("hex");
 }
-
-const orderings = {
-  FEFO: "expiry_date ASC, received_at ASC, id ASC",
-  FIFO: "received_at ASC, id ASC",
-  LIFO: "received_at DESC, id DESC"
-};
 
 // Quantities are DECIMAL(12,2) in MySQL. Allocate in hundredths to avoid rounding drift.
 const units = value => Math.round(Number(value) * 100);
 
-export async function planIssue(conn, items, strategy, { lock = false } = {}) {
+export async function planIssue(conn, items, { lock = false, strategy = "AUTO" } = {}) {
+  if (!["AUTO", "FIFO", "FEFO"].includes(strategy)) throw new Error("Chỉ hỗ trợ AUTO, FIFO hoặc FEFO.");
+  const methods = new Map();
   normalizeItems(items, false, true);
-  const ordering = orderings[strategy];
-  if (!ordering) throw new Error("Chiến lược xuất không hợp lệ.");
   const stock = new Map();
   const candidates = new Map();
-  // Lock products in a stable order when approving concurrent documents.
+  // Scan each product in stable order when confirming concurrent documents.
   for (const productId of [...new Set(items.map(item => item.product_id))].sort((a, b) => a - b)) {
     const [batches] = await conn.query(`SELECT * FROM batches
-      WHERE product_id = ? AND quantity > 0 AND expiry_date >= CURDATE()
-      ORDER BY ${ordering}${lock ? " FOR UPDATE" : ""}`, [productId]);
+      WHERE product_id = ? AND quantity > 0 AND (expiry_date >= CURDATE() OR expiry_date IS NULL)
+      ORDER BY received_at ASC, id ASC${lock ? " FOR UPDATE" : ""}`, [productId]);
+    // SQL has ordered by receipt date and id. Stable sorting preserves FIFO for ties.
+    const method = strategy === "AUTO" ? (batches.some(b => b.expiry_date != null) ? "FEFO" : "FIFO") : strategy;
+    methods.set(productId, method);
+    if (method === "FEFO") {
+      batches.sort((a, b) => {
+        if (a.expiry_date == null || b.expiry_date == null) return Number(a.expiry_date == null) - Number(b.expiry_date == null);
+        return a.expiry_date < b.expiry_date ? -1 : a.expiry_date > b.expiry_date ? 1 : 0;
+      });
+    }
     stock.set(productId, batches.map(batch => ({ ...batch, remaining: units(batch.quantity) })));
     candidates.set(productId, batches.map(batch => ({
       batch_id: batch.id, batch_code: batch.batch_code, quantity: Number(batch.quantity),
@@ -49,50 +52,7 @@ export async function planIssue(conn, items, strategy, { lock = false } = {}) {
       batch.remaining -= allocated;
       remaining -= allocated;
     }
-    return { ...item, available_quantity: available / 100, shortage_quantity: remaining / 100,
+    return { ...item, allocation_method: methods.get(item.product_id), available_quantity: available / 100, shortage_quantity: remaining / 100,
       available_batches: candidates.get(item.product_id), allocations };
-  });
-}
-
-// The caller must hold the batch locks from planIssue until the approval commits.
-export function adjustIssue(plan, selections) {
-  if (!Array.isArray(selections) || selections.length !== plan.length) {
-    throw new Error("Điều chỉnh lô phải có đủ các dòng hàng của phiếu.");
-  }
-  const seenItems = new Set();
-  const remaining = new Map();
-  for (const item of plan) {
-    for (const batch of item.available_batches) remaining.set(batch.batch_id, units(batch.quantity));
-  }
-  const selectedItems = new Map();
-  for (const selection of selections) {
-    if (!selection || !Number.isInteger(selection.itemId) || seenItems.has(selection.itemId)
-        || !plan.some(item => item.id === selection.itemId) || !Array.isArray(selection.allocations)
-        || !selection.allocations.length) {
-      throw new Error("Dòng hàng điều chỉnh không hợp lệ hoặc bị trùng.");
-    }
-    seenItems.add(selection.itemId);
-    selectedItems.set(selection.itemId, selection.allocations);
-  }
-  return plan.map(item => {
-    const seenBatches = new Set();
-    let total = 0;
-    const allocations = selectedItems.get(item.id).map(selection => {
-      const batch = item.available_batches.find(batch => batch.batch_id === selection?.batchId);
-      const quantity = selection?.quantity;
-      if (!batch || seenBatches.has(batch.batch_id)) throw new Error("Lô điều chỉnh không hợp lệ, hết hạn, hết hàng hoặc bị trùng.");
-      if (typeof quantity !== "number" || !Number.isFinite(quantity) || quantity <= 0
-          || !Number.isSafeInteger(units(quantity)) || Math.abs(quantity * 100 - units(quantity)) > 1e-7) {
-        throw new Error("Số lượng điều chỉnh phải lớn hơn 0 và có tối đa 2 chữ số thập phân.");
-      }
-      const requested = units(quantity);
-      if (requested > remaining.get(batch.batch_id)) throw new Error(`Lô ${batch.batch_code} không đủ tồn kho khả dụng.`);
-      seenBatches.add(batch.batch_id);
-      remaining.set(batch.batch_id, remaining.get(batch.batch_id) - requested);
-      total += requested;
-      return { ...batch, quantity: requested / 100 };
-    });
-    if (total !== units(item.quantity)) throw new Error("Tổng số lượng điều chỉnh phải bằng số lượng yêu cầu ở từng dòng hàng.");
-    return { ...item, allocations, shortage_quantity: 0 };
   });
 }

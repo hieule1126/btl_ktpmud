@@ -19,3 +19,15 @@ export function requireManager(req, res, next) {
   next();
 }
 
+
+export function requireDocumentCreator(req, res, next) {
+  if (!["WAREHOUSE_MANAGER", "WAREHOUSE_STAFF"].includes(req.user?.role)) {
+    return res.status(403).json({ message: "Chỉ quản lý kho và nhân viên kho được lập phiếu." });
+  }
+  next();
+}
+
+export function requireStaff(req, res, next) {
+  if (req.user?.role !== "WAREHOUSE_STAFF") return res.status(403).json({ message: "Chỉ nhân viên kho được thực hiện thao tác này." });
+  next();
+}

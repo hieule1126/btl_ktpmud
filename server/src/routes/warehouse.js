@@ -1,11 +1,26 @@
 import { Router } from "express";
 import { db } from "../db.js";
-import { requireAuth, requireManager } from "../middleware/auth.js";
-import { planIssue, adjustIssue, allocationReviewToken } from "../services/issue-allocation.js";
-import { documentCode, normalizeItems, validateReceipt, checkProducts, textField, requestIdentity, digest } from "../services/document-validation.js";
+import { requireAuth, requireDocumentCreator, requireManager, requireStaff } from "../middleware/auth.js";
+import { planIssue, allocationReviewToken } from "../services/issue-allocation.js";
+import { documentCode, normalizeItems, validateReceipt, reviewLocations, checkProducts, textField, requestIdentity, digest } from "../services/document-validation.js";
+import { sourceColumns, receiptStorageColumns, productStorageFields } from "../services/product-classification.js";
+
+import { parseReceiptUpload, readReceipt, attachment } from "../services/sds-upload.js";
+import { normalizeStorage } from "../services/product-classification.js";
 
 const router = Router();
 router.use(requireAuth);
+
+async function recordEvent(conn, kind, id, actor, previous, status, reason = null) {
+  await conn.query(`INSERT INTO document_history
+    (receipt_id, issue_id, actor_id, previous_status, new_status, reason)
+    VALUES (?, ?, ?, ?, ?, ?)`, [kind === "receipts" ? id : null, kind === "issues" ? id : null, actor, previous, status, reason]);
+}
+
+function receiptReviewToken(items, profiles, receipt, rules) {
+  return digest({ items, rules, supplier: receipt.supplier, source: receipt.source_type,
+    director: receipt.director_sha256, kind: receipt.supplier_document_kind, document: receipt.supplier_document_sha256, storage: profiles.map(profile => [...productStorageFields, "storage_note"].map(field => profile[field])) });
+}
 
 async function replayCreation(conn, table, identity, userId, res) {
   const [[existing]] = await conn.query(`SELECT id, code, request_hash FROM ${table} WHERE created_by = ? AND request_key = ?`, [userId, identity.key]);
@@ -19,17 +34,14 @@ router.get("/dashboard", async (_req, res, next) => {
   try {
     const [[summary]] = await db.query(`
       SELECT
-        (SELECT COUNT(*) FROM products) AS product_count,
-        (SELECT COUNT(*) FROM batches WHERE quantity > 0) AS batch_count,
-        (SELECT COALESCE(SUM(quantity), 0) FROM batches) AS item_count,
-        (SELECT COUNT(*) FROM stock_receipts WHERE status = 'PENDING') +
-        (SELECT COUNT(*) FROM stock_issues WHERE status = 'PENDING') AS pending_count`);
-    const [pending] = await db.query(`
-      SELECT id, code, 'IMPORT' AS type, created_at FROM stock_receipts WHERE status = 'PENDING'
-      UNION ALL
-      SELECT id, code, 'EXPORT' AS type, created_at FROM stock_issues WHERE status = 'PENDING'
-      ORDER BY created_at DESC LIMIT 6`);
-    res.json({ summary, pending });
+        (SELECT COUNT(*) FROM products WHERE archived = FALSE) AS product_count,
+        (SELECT COUNT(DISTINCT b.product_id, b.batch_code) FROM batches b JOIN products p ON p.id = b.product_id
+          WHERE p.archived = FALSE AND b.quantity > 0) AS batch_count,
+        (SELECT COUNT(*) FROM products p WHERE p.archived = FALSE AND
+          COALESCE((SELECT SUM(b.quantity) FROM batches b WHERE b.product_id = p.id), 0) <= p.minimum_stock) AS low_stock_count,
+        (SELECT COUNT(*) FROM stock_receipts WHERE status IN ('PENDING', 'READY')) +
+        (SELECT COUNT(*) FROM stock_issues WHERE status IN ('PENDING', 'READY')) AS pending_count`);
+    res.json({ summary });
   } catch (error) { next(error); }
 });
 
@@ -45,12 +57,31 @@ router.get("/receipts", async (_req, res, next) => {
   } catch (error) { next(error); }
 });
 
-router.post("/receipts", async (req, res, next) => {
+router.post("/receipts", requireDocumentCreator, parseReceiptUpload, async (req, res, next) => {
   try {
-    const supplier = textField(req.body.supplier ?? "", "Nhà cung cấp", 180);
-    const note = textField(req.body.note ?? "", "Ghi chú", 5000);
-    const items = normalizeItems(req.body.items, true);
-    const identity = requestIdentity(req.body, { supplier, note, items });
+    const { data, form } = await readReceipt(req);
+    const supplier = textField(data.supplier, "Nhà cung cấp hoặc bộ phận sản xuất", 180, true);
+    const note = textField(data.note ?? "", "Ghi chú", 5000);
+    const items = normalizeItems(data.items, true);
+    if (!["SUPPLIER", "IN_HOUSE"].includes(data.sourceType)) throw new Error("Chọn nguồn hàng.");
+    const external = data.sourceType === "SUPPLIER";
+    const productPdf = external || Boolean(form?.has("supplierDocument"));
+    const source = {
+      source_type: data.sourceType, supplier_document_kind: productPdf ? "PRODUCT_INFO" : null,
+      ...await attachment(form, "directorApproval", "director", "văn bản đồng ý nhập kho của giám đốc", true),
+      ...await attachment(form, "supplierDocument", "supplier_document", "thông tin sản phẩm", productPdf)
+    };
+    if (data.supplierDocumentKind && data.supplierDocumentKind !== "PRODUCT_INFO") throw new Error("Chọn đúng PDF thông tin sản phẩm.");
+    const profiles = [];
+    for (const [index, line] of data.items.entries()) {
+      try {
+        const storage = normalizeStorage(line);
+        profiles.push({ ...storage, ...await attachment(form, "sds-" + index, "sds", "SDS", storage.follow_sds) });
+      } catch (error) { throw new Error(`Dòng ${index + 1}: ${error.message}`); }
+    }
+    const identity = requestIdentity(data, { supplier, note, items,
+      source: { ...source, supplier_document_pdf: undefined, director_pdf: undefined },
+      profiles: profiles.map(({ sds_pdf, ...metadata }) => metadata) });
     const conn = await db.getConnection();
     try {
       await conn.beginTransaction();
@@ -60,15 +91,18 @@ router.post("/receipts", async (req, res, next) => {
         "INSERT INTO stock_receipts (code, supplier, note, status, created_by, request_key, request_hash) VALUES (?, ?, ?, 'PENDING', ?, ?, ?)",
         [code, supplier, note, req.user.id, identity.key, identity.hash]
       );
-      await validateReceipt(conn, items, { lock: true });
-      for (const item of items) {
-        await conn.query(`INSERT INTO stock_receipt_items
+      await conn.query("INSERT INTO receipt_sources SET ?", [{ receipt_id: receipt.insertId, ...source }]);
+      await validateReceipt(conn, items, { lock: true, profiles, pending: true });
+      for (const [index, item] of items.entries()) {
+        const [line] = await conn.query(`INSERT INTO stock_receipt_items
           (receipt_id, product_id, batch_code, quantity, expiry_date, location)
           VALUES (?, ?, ?, ?, ?, ?)`,
           [receipt.insertId, item.productId, item.batchCode, Number(item.quantity), item.expiryDate, item.location]);
+        await conn.query("INSERT INTO receipt_storage SET ?", [{ item_id: line.insertId, ...profiles[index] }]);
       }
+      await recordEvent(conn, "receipts", receipt.insertId, req.user.id, null, "PENDING");
       await conn.commit();
-      res.status(201).json({ id: receipt.insertId, code, message: "Đã gửi phiếu nhập chờ phê duyệt." });
+      res.status(201).json({ id: receipt.insertId, code, message: "Đã gửi yêu cầu nhập kho để kiểm tra." });
     } catch (error) {
       await conn.rollback();
       if (error.code === "ER_DUP_ENTRY" && await replayCreation(conn, "stock_receipts", identity, req.user.id, res)) return;
@@ -88,30 +122,32 @@ router.get("/issues", async (_req, res, next) => {
   } catch (error) { next(error); }
 });
 
-router.post("/issues", async (req, res, next) => {
+router.post("/issues", requireDocumentCreator, async (req, res, next) => {
   try {
-    const { strategy = "FEFO" } = req.body;
-    if (!['FEFO', 'FIFO', 'LIFO'].includes(strategy)) return res.status(400).json({ message: "Chỉ hỗ trợ chính sách xuất FEFO, FIFO hoặc LIFO." });
-    const requestedBy = textField(req.body.requestedBy ?? "", "Bộ phận yêu cầu", 180);
+    const strategy = "AUTO";
+    if (req.body.strategy !== undefined && req.body.strategy !== strategy) throw new Error("Hệ thống tự chọn FIFO hoặc FEFO theo sản phẩm.");
+    const requestedBy = textField(req.body.requestedBy, "Bộ phận yêu cầu", 180, true);
+    const reference = textField(req.body.reference, "Số phiếu đề nghị cấp vật tư", 100, true);
     const note = textField(req.body.note ?? "", "Ghi chú", 5000);
     const items = normalizeItems(req.body.items);
-    const identity = requestIdentity(req.body, { requestedBy, note, strategy, items });
+    const identity = requestIdentity(req.body, { requestedBy, reference, note, strategy, items });
     const conn = await db.getConnection();
     try {
       await conn.beginTransaction();
       if (await replayCreation(conn, "stock_issues", identity, req.user.id, res)) { await conn.commit(); return; }
       const code = documentCode("PX");
       const [issue] = await conn.query(
-        "INSERT INTO stock_issues (code, requested_by, note, strategy, status, created_by, request_key, request_hash) VALUES (?, ?, ?, ?, 'PENDING', ?, ?, ?)",
-        [code, requestedBy, note, strategy, req.user.id, identity.key, identity.hash]
+        "INSERT INTO stock_issues (code, requested_by, reference_code, note, strategy, status, created_by, request_key, request_hash) VALUES (?, ?, ?, ?, ?, 'PENDING', ?, ?, ?)",
+        [code, requestedBy, reference, note, strategy, req.user.id, identity.key, identity.hash]
       );
       await checkProducts(conn, items);
       for (const item of items) {
         await conn.query("INSERT INTO stock_issue_items (issue_id, product_id, quantity) VALUES (?, ?, ?)",
           [issue.insertId, item.productId, Number(item.quantity)]);
       }
+      await recordEvent(conn, "issues", issue.insertId, req.user.id, null, "PENDING");
       await conn.commit();
-      res.status(201).json({ id: issue.insertId, code, message: "Đã gửi phiếu xuất chờ phê duyệt." });
+      res.status(201).json({ id: issue.insertId, code, message: "Đã ghi nhận đề nghị xuất kho để kiểm tra tồn." });
     } catch (error) {
       await conn.rollback();
       if (error.code === "ER_DUP_ENTRY" && await replayCreation(conn, "stock_issues", identity, req.user.id, res)) return;
@@ -130,28 +166,36 @@ router.get("/:kind/:id", async (req, res, next) => {
     const conn = await db.getConnection();
     try {
       await conn.beginTransaction();
-      const [[document]] = await conn.query(`SELECT d.*, u.full_name AS creator_name, a.full_name AS approver_name
-        FROM ${table} d JOIN users u ON u.id = d.created_by
-        LEFT JOIN users a ON a.id = d.approved_by WHERE d.id = ?`, [req.params.id]);
+      const [[document]] = await conn.query(`SELECT d.*${isReceipt ? `, ${sourceColumns}` : ""}, u.full_name AS creator_name, a.full_name AS approver_name, v.full_name AS reviewer_name
+        FROM ${table} d ${isReceipt ? "LEFT JOIN receipt_sources src ON src.receipt_id = d.id" : ""} JOIN users u ON u.id = d.created_by
+        LEFT JOIN users a ON a.id = d.approved_by LEFT JOIN users v ON v.id = d.reviewed_by WHERE d.id = ?`, [req.params.id]);
       if (!document) {
         await conn.rollback();
         return res.status(404).json({ message: "Không tìm thấy phiếu." });
       }
-      let [items] = await conn.query(`SELECT i.*, p.sku, p.name AS product_name, p.unit
+      let [items] = await conn.query(`SELECT i.*, p.sku, p.name AS product_name, p.unit${isReceipt ? `, ${receiptStorageColumns}, st.item_id AS storage_item_id` : ""}
         FROM ${itemTable} i JOIN products p ON p.id = i.product_id
+        ${isReceipt ? "LEFT JOIN receipt_storage st ON st.item_id = i.id" : ""}
         WHERE i.${foreignKey} = ? ORDER BY i.id`, [document.id]);
-      if (isReceipt && document.status === "PENDING") {
+      const inProgress = ["PENDING", "READY"].includes(document.status);
+      if (isReceipt && inProgress) {
         try {
           const normalized = normalizeItems(items, true, true);
-          await validateReceipt(conn, normalized);
+          const rules = await validateReceipt(conn, normalized, { pending: document.status === "PENDING" });
+          if (document.status === "PENDING") {
+            items.forEach((line, i) => {
+              line.existing_location = rules[i].existing;
+              line.location_group = items[rules[i].first].id;
+            });
+          }
           document.can_approve = true;
-          document.review_token = digest(normalized);
+          document.review_token = receiptReviewToken(normalized, items, document, rules);
         } catch (error) {
           document.can_approve = false;
           document.validation_error = error.message;
         }
-      } else if (!isReceipt && document.status === "PENDING") {
-        items = await planIssue(conn, items, document.strategy);
+      } else if (!isReceipt && inProgress) {
+        items = await planIssue(conn, items, { strategy: document.strategy });
         document.can_approve = items.length > 0 && items.every(item => item.shortage_quantity === 0);
         document.review_token = allocationReviewToken(items);
       } else if (!isReceipt) {
@@ -164,82 +208,135 @@ router.get("/:kind/:id", async (req, res, next) => {
           FROM stock_issue_adjustments a JOIN users u ON u.id = a.adjusted_by WHERE a.issue_id = ?`, [document.id]);
         document.adjustment = adjustment || null;
       }
+      const [history] = await conn.query(`SELECT h.*, u.full_name AS actor_name FROM document_history h
+        JOIN users u ON u.id = h.actor_id WHERE h.${foreignKey} = ? ORDER BY h.changed_at, h.id`, [document.id]);
       await conn.commit();
-      res.json({ ...document, items });
+      res.json({ ...document, items, history });
     } catch (error) { await conn.rollback(); throw error; } finally { conn.release(); }
   } catch (error) { next(error); }
 });
 
-router.post("/receipts/:id/approve", requireManager, async (req, res, next) => {
-  try {
-    const conn = await db.getConnection();
+function receiptAction(action) {
+  return async (req, res, next) => {
     try {
-      await conn.beginTransaction();
-      const [[receipt]] = await conn.query("SELECT * FROM stock_receipts WHERE id = ? FOR UPDATE", [req.params.id]);
-      if (!receipt || receipt.status !== "PENDING") throw new Error("Phiếu nhập không còn ở trạng thái chờ duyệt.");
-      const [items] = await conn.query("SELECT * FROM stock_receipt_items WHERE receipt_id = ? ORDER BY id", [receipt.id]);
-      const normalized = normalizeItems(items, true, true);
-      await validateReceipt(conn, normalized, { lock: true });
-      if (req.body?.reviewToken !== digest(normalized)) throw new Error("Nội dung phiếu đã thay đổi hoặc chưa được xem. Vui lòng tải lại chi tiết phiếu trước khi duyệt.");
-      for (const item of items) {
-        await conn.query(`INSERT INTO batches (product_id, batch_code, quantity, expiry_date, location, received_at)
-          VALUES (?, ?, ?, ?, ?, CURDATE()) ON DUPLICATE KEY UPDATE quantity = quantity + VALUES(quantity)`, [item.product_id, item.batch_code.trim(), item.quantity, item.expiry_date, item.location.trim()]);
-      }
-      await conn.query("UPDATE stock_receipts SET status = 'APPROVED', approved_by = ?, approved_at = NOW() WHERE id = ?", [req.user.id, receipt.id]);
-      await conn.commit();
-      res.json({ message: "Đã phê duyệt phiếu nhập và cập nhật tồn kho." });
-    } catch (error) { await conn.rollback(); throw error; } finally { conn.release(); }
-  } catch (error) { next(error); }
-});
-
-router.post("/issues/:id/approve", requireManager, async (req, res, next) => {
-  try {
-    const conn = await db.getConnection();
-    try {
-      await conn.beginTransaction();
-      const [[issue]] = await conn.query("SELECT * FROM stock_issues WHERE id = ? FOR UPDATE", [req.params.id]);
-      if (!issue || issue.status !== "PENDING") throw new Error("Phiếu xuất không còn ở trạng thái chờ duyệt.");
-      const [items] = await conn.query("SELECT * FROM stock_issue_items WHERE issue_id = ? ORDER BY id", [issue.id]);
-      const suggestedPlan = await planIssue(conn, items, issue.strategy, { lock: true });
-      if (!suggestedPlan.length || suggestedPlan.some(item => item.shortage_quantity > 0)) {
-        const shortages = suggestedPlan.filter(item => item.shortage_quantity > 0).map(item => `Sản phẩm #${item.product_id}: yêu cầu ${item.quantity}, khả dụng cho dòng ${item.available_quantity}, thiếu ${item.shortage_quantity}`).join("; ");
-        throw new Error(`Không đủ tồn kho khả dụng sau khi loại lô hết hạn. ${shortages}. Vui lòng xem lại chi tiết phiếu.`);
-      }
-      if (req.body?.reviewToken !== allocationReviewToken(suggestedPlan)) {
-        throw new Error("Phân bổ lô đã thay đổi hoặc chưa được xem. Vui lòng tải lại chi tiết phiếu trước khi duyệt.");
-      }
-      let plan = suggestedPlan;
-      const adjustment = req.body?.adjustment;
-      if (adjustment !== undefined) {
-        const reason = typeof adjustment?.reason === "string" ? adjustment.reason.trim() : "";
-        if (!reason || reason.length > 1000) throw new Error("Lý do điều chỉnh lô là bắt buộc và không được quá 1.000 ký tự.");
-        plan = adjustIssue(suggestedPlan, adjustment.items);
-        const snapshot = rows => JSON.stringify(rows.map(item => ({ item_id: item.id, allocations: item.allocations })));
-        await conn.query(`INSERT INTO stock_issue_adjustments
-          (issue_id, reason, adjusted_by, suggested_allocations, selected_allocations) VALUES (?, ?, ?, ?, ?)`,
-          [issue.id, reason, req.user.id, snapshot(suggestedPlan), snapshot(plan)]);
-      }
-      for (const item of plan) {
-        for (const allocation of item.allocations) {
-          await conn.query("UPDATE batches SET quantity = quantity - ? WHERE id = ?", [allocation.quantity, allocation.batch_id]);
-          await conn.query("INSERT INTO stock_issue_allocations (issue_item_id, batch_id, quantity) VALUES (?, ?, ?)", [item.id, allocation.batch_id, allocation.quantity]);
+      const conn = await db.getConnection();
+      try {
+        await conn.beginTransaction();
+        const [[receipt]] = await conn.query(`SELECT d.*, ${sourceColumns} FROM stock_receipts d LEFT JOIN receipt_sources src ON src.receipt_id = d.id WHERE d.id = ? FOR UPDATE`, [req.params.id]);
+        const expected = action === "complete" ? "READY" : "PENDING";
+        if (!receipt || receipt.status !== expected) {
+          throw new Error("Trạng thái phiếu nhập không phù hợp với thao tác. Vui lòng tải lại phiếu.");
         }
-      }
-      await conn.query("UPDATE stock_issues SET status = 'APPROVED', approved_by = ?, approved_at = NOW() WHERE id = ?", [req.user.id, issue.id]);
-      await conn.commit();
-      res.json({ message: adjustment ? "Đã phê duyệt phiếu xuất, lưu lý do điều chỉnh lô và cập nhật tồn kho." : "Đã phê duyệt phiếu xuất và trừ tồn kho theo chính sách đã chọn." });
-    } catch (error) { await conn.rollback(); throw error; } finally { conn.release(); }
-  } catch (error) { next(error); }
-});
+        const [items] = await conn.query("SELECT * FROM stock_receipt_items WHERE receipt_id = ? ORDER BY id FOR UPDATE", [receipt.id]);
+        const normalized = normalizeItems(items, true, true);
+        const rules = await validateReceipt(conn, normalized, { lock: true, pending: action === "review" });
+        const [profiles] = await conn.query(`SELECT ${receiptStorageColumns}
+          FROM stock_receipt_items i JOIN products p ON p.id = i.product_id
+          LEFT JOIN receipt_storage st ON st.item_id = i.id
+          WHERE i.receipt_id = ? ORDER BY i.id FOR UPDATE`, [receipt.id]);
+        if (req.body?.reviewToken !== receiptReviewToken(normalized, profiles, receipt, rules)) {
+          throw new Error("Nội dung phiếu, vị trí lô hoặc yêu cầu bảo quản đã thay đổi, hoặc phiếu chưa được xem. Vui lòng tải lại chi tiết trước khi duyệt.");
+        }
+        if (action === "review") {
+          if (req.body?.confirmed !== true) throw new Error("Xác nhận đã kiểm tra văn bản đồng ý nhập kho, hàng theo chứng từ và vị trí lưu kho đáp ứng yêu cầu bảo quản.");
+          const reference = textField(req.body?.checkReference, "Số biên bản kiểm tra đã ký", 100, true);
+          const locations = reviewLocations(normalized, rules, req.body.locations);
+          for (const [i, line] of items.entries()) {
+            await conn.query("UPDATE stock_receipt_items SET location = ? WHERE id = ? AND receipt_id = ?",
+              [locations[i], line.id, receipt.id]);
+          }
+          await conn.query("UPDATE stock_receipts SET status = 'READY', inspection_reference = ?, reviewed_by = ?, reviewed_at = NOW() WHERE id = ?", [reference, req.user.id, receipt.id]);
+          await recordEvent(conn, "receipts", receipt.id, req.user.id, "PENDING", "READY");
+          await conn.commit();
+          return res.json({ message: "Đã xác nhận hàng đạt kiểm tra. Thủ kho có thể ghi nhận nhập kho." });
+        }
+        if (req.body?.confirmed !== true) throw new Error("Xác nhận đã nhập hàng theo phiếu nhập kho có đủ chữ ký.");
+        for (const item of items) {
+          await conn.query(`INSERT INTO batches (product_id, receipt_id, batch_code, quantity, expiry_date, location, received_at)
+            VALUES (?, ?, ?, ?, ?, ?, CURDATE()) ON DUPLICATE KEY UPDATE quantity = quantity + VALUES(quantity)`,
+            [item.product_id, receipt.id, item.batch_code.trim(), item.quantity, item.expiry_date, item.location.trim()]);
+        }
+        await conn.query("UPDATE stock_receipts SET status = 'APPROVED', approved_by = ?, approved_at = NOW() WHERE id = ?", [req.user.id, receipt.id]);
+        await recordEvent(conn, "receipts", receipt.id, req.user.id, "READY", "APPROVED");
+        await conn.commit();
+        res.json({ message: "Đã ghi nhận nhập kho và cập nhật tồn kho." });
+      } catch (error) { await conn.rollback(); throw error; } finally { conn.release(); }
+    } catch (error) { next(error); }
+  };
+}
+
+router.post("/receipts/:id/review", requireManager, receiptAction("review"));
+router.post("/receipts/:id/approve", requireStaff, receiptAction("complete"));
+
+function issueAction(action) {
+  return async (req, res, next) => {
+    try {
+      const conn = await db.getConnection();
+      try {
+        await conn.beginTransaction();
+        const [[issue]] = await conn.query("SELECT * FROM stock_issues WHERE id = ? FOR UPDATE", [req.params.id]);
+        const expected = action === "complete" ? "READY" : "PENDING";
+        if (!issue || issue.status !== expected) {
+          throw new Error("Trạng thái phiếu xuất không phù hợp với thao tác. Vui lòng tải lại phiếu.");
+        }
+        const [items] = await conn.query("SELECT * FROM stock_issue_items WHERE issue_id = ? ORDER BY id", [issue.id]);
+        const suggestedPlan = await planIssue(conn, items, { lock: true, strategy: issue.strategy });
+        if (!suggestedPlan.length || suggestedPlan.some(item => item.shortage_quantity > 0)) {
+          const shortages = suggestedPlan.filter(item => item.shortage_quantity > 0).map(item => `Sản phẩm #${item.product_id}: yêu cầu ${item.quantity}, khả dụng cho dòng ${item.available_quantity}, thiếu ${item.shortage_quantity}`).join("; ");
+          throw new Error(`Không đủ tồn kho khả dụng sau khi loại lô hết hạn. ${shortages}. Vui lòng xem lại chi tiết phiếu.`);
+        }
+        if (req.body?.reviewToken !== allocationReviewToken(suggestedPlan)) {
+          throw new Error("Phân bổ lô đã thay đổi hoặc chưa được xem. Vui lòng tải lại chi tiết phiếu trước khi duyệt.");
+        }
+        if (action === "review") {
+          if (req.body?.confirmed !== true) throw new Error("Xác nhận đề nghị đã được duyệt và tồn kho đáp ứng yêu cầu.");
+          const reference = textField(req.body?.checkReference, "Số phiếu lĩnh vật tư BM.SX.01.06", 100, true);
+          const requestReference = issue.reference_code || textField(req.body?.reference, "Số chứng từ yêu cầu", 100, true);
+          await conn.query("UPDATE stock_issues SET reference_code = ?, status = 'READY', issue_slip_reference = ?, reviewed_by = ?, reviewed_at = NOW() WHERE id = ?", [requestReference, reference, req.user.id, issue.id]);
+          await recordEvent(conn, "issues", issue.id, req.user.id, "PENDING", "READY");
+          await conn.commit();
+          return res.json({ message: "Đã kiểm tra đề nghị và tồn kho. Thủ kho có thể giao hàng theo phiếu xuất." });
+        }
+        const receiver = textField(req.body?.receiver, "Họ tên người nhận", 180, true);
+        if (req.body?.confirmed !== true) throw new Error("Xác nhận người nhận đã kiểm và ký nhận hàng.");
+        for (const item of suggestedPlan) {
+          await conn.query("UPDATE stock_issue_items SET allocation_method = ? WHERE id = ?", [item.allocation_method, item.id]);
+          for (const allocation of item.allocations) {
+            await conn.query("UPDATE batches SET quantity = quantity - ? WHERE id = ?", [allocation.quantity, allocation.batch_id]);
+            await conn.query("INSERT INTO stock_issue_allocations (issue_item_id, batch_id, quantity) VALUES (?, ?, ?)", [item.id, allocation.batch_id, allocation.quantity]);
+          }
+        }
+        await conn.query("UPDATE stock_issues SET status = 'APPROVED', approved_by = ?, approved_at = NOW(), receiver_name = ? WHERE id = ?", [req.user.id, receiver, issue.id]);
+        await recordEvent(conn, "issues", issue.id, req.user.id, "READY", "APPROVED");
+        await conn.commit();
+        res.json({ message: "Đã ghi nhận xuất kho và cập nhật tồn kho." });
+      } catch (error) { await conn.rollback(); throw error; } finally { conn.release(); }
+    } catch (error) { next(error); }
+  };
+}
+
+router.post("/issues/:id/review", requireManager, issueAction("review"));
+router.post("/issues/:id/approve", requireStaff, issueAction("complete"));
 
 router.post("/:kind/:id/reject", requireManager, async (req, res, next) => {
   try {
     const table = req.params.kind === "receipts" ? "stock_receipts" : req.params.kind === "issues" ? "stock_issues" : null;
     if (!table) return res.status(404).json({ message: "Loại phiếu không hợp lệ." });
     const reason = textField(req.body?.reason, "Lý do từ chối", 1000, true);
-    const [result] = await db.query(`UPDATE ${table} SET status = 'REJECTED', rejection_reason = ?, approved_by = ?, approved_at = NOW() WHERE id = ? AND status = 'PENDING'`, [reason, req.user.id, req.params.id]);
-    if (!result.affectedRows) return res.status(400).json({ message: "Phiếu không còn ở trạng thái chờ duyệt." });
-    res.json({ message: "Đã từ chối phiếu." });
+    const conn = await db.getConnection();
+    try {
+      await conn.beginTransaction();
+      const [[doc]] = await conn.query(`SELECT id, status FROM ${table} WHERE id = ? FOR UPDATE`, [req.params.id]);
+      if (!doc || !["PENDING", "READY"].includes(doc.status)) {
+        await conn.rollback();
+        return res.status(400).json({ message: "Phiếu đã được xử lý." });
+      }
+      const previousStatus = doc.status;
+      await conn.query(`UPDATE ${table} SET status = 'REJECTED', rejection_reason = ?, approved_by = ?, approved_at = NOW() WHERE id = ?`, [reason, req.user.id, doc.id]);
+      await recordEvent(conn, req.params.kind, doc.id, req.user.id, previousStatus, "REJECTED", reason);
+      await conn.commit();
+      res.json({ message: "Đã từ chối phiếu." });
+    } catch (error) { await conn.rollback(); throw error; } finally { conn.release(); }
   } catch (error) { next(error); }
 });
 

@@ -1,10 +1,12 @@
+
 import { useEffect, useRef, useState } from "react";
 import { api } from "./api.js";
 import { cleanText } from "./text.js";
+import { SourceSummary, StorageSummary } from "./ProductClassification.jsx";
 
 const number = value => new Intl.NumberFormat("vi-VN").format(Number(value || 0));
 const date = value => value ? new Intl.DateTimeFormat("vi-VN").format(new Date(value)) : "—";
-const statuses = { PENDING: "Chờ duyệt", APPROVED: "Đã duyệt", REJECTED: "Đã từ chối" };
+export const documentStatuses = { PENDING: "Chờ kiểm tra", READY: "Chờ nhập / giao hàng", APPROVED: "Đã ghi sổ", REJECTED: "Đã từ chối" };
 
 export default function DocumentDetail({ kind, id, isManager, onBack, onDone }) {
   const [document, setDocument] = useState(null);
@@ -12,171 +14,181 @@ export default function DocumentDetail({ kind, id, isManager, onBack, onDone }) 
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const [version, setVersion] = useState(0);
-  const [adjusting, setAdjusting] = useState(false);
-  const [selections, setSelections] = useState({});
-  const [reason, setReason] = useState("");
+  const [checkReference, setCheckReference] = useState("");
+  const [requestReference, setRequestReference] = useState("");
   const [rejectionReason, setRejectionReason] = useState("");
+  const [receiver, setReceiver] = useState("");
+  const [locations, setLocations] = useState({});
+  const locationFor = item => item.existing_location ?? locations[item.location_group ?? item.id] ?? "";
+  const [confirmed, setConfirmed] = useState(false);
   const submitting = useRef(false);
   const isReceipt = kind === "receipts";
 
   useEffect(() => {
     const controller = new AbortController();
     setLoading(true);
-    setDocument(null);
-    setAdjusting(false);
-    setSelections({});
-    setReason("");
-    setRejectionReason("");
+    setConfirmed(false);
+    setLocations({});
     api(`/warehouse/${kind}/${id}`, { signal: controller.signal })
       .then(data => { if (!controller.signal.aborted) setDocument(data); })
-      .catch(err => { if (!controller.signal.aborted) setError(err.message); })
+      .catch(err => { if (!controller.signal.aborted) { setDocument(null); setError(err.message); } })
       .finally(() => { if (!controller.signal.aborted) setLoading(false); });
     return () => controller.abort();
   }, [kind, id, version]);
 
-  const startAdjustment = () => {
-    setSelections(Object.fromEntries(document.items.map(item => [item.id,
-      Object.fromEntries(item.allocations.map(allocation => [allocation.batch_id, allocation.quantity]))
-    ])));
-    setReason("");
-    setAdjusting(true);
-  };
-  const selectedTotal = item => Object.values(selections[item.id] || {}).reduce((sum, value) => sum + Math.round(Number(value) * 100), 0) / 100;
-  const adjustmentItems = document?.items.map(item => ({
-    itemId: item.id,
-    allocations: (item.available_batches || []).filter(batch => Number(selections[item.id]?.[batch.batch_id]) > 0)
-      .map(batch => ({ batchId: batch.batch_id, quantity: Number(selections[item.id][batch.batch_id]) }))
-  })) || [];
-  const batchTotals = new Map();
-  for (const item of adjustmentItems) {
-    for (const allocation of item.allocations) batchTotals.set(allocation.batchId, (batchTotals.get(allocation.batchId) || 0) + Math.round(allocation.quantity * 100));
-  }
-  const adjustmentValid = !adjusting || (reason.trim().length > 0 && reason.trim().length <= 1000 && document?.items.every(item =>
-    Math.round(selectedTotal(item) * 100) === Math.round(Number(item.quantity) * 100)
-    && (item.available_batches || []).every(batch => {
-      const quantity = Number(selections[item.id]?.[batch.batch_id] || 0);
-      return Number.isFinite(quantity) && quantity >= 0 && Math.abs(quantity * 100 - Math.round(quantity * 100)) < 1e-7
-        && (batchTotals.get(batch.batch_id) || 0) <= Math.round(Number(batch.quantity) * 100);
-    })
-  ));
-
   const decide = async action => {
     if (submitting.current) return;
-    if (action === "approve" && !adjustmentValid) return;
-    if (action === "reject" && !rejectionReason.trim()) { setError("Vui lòng nhập lý do từ chối."); return; }
     submitting.current = true;
     setBusy(true);
     setError("");
     try {
       const result = await api(`/warehouse/${kind}/${id}/${action}`, {
         method: "POST", body: JSON.stringify({
-          reviewToken: document.review_token,
-          ...(action === "reject" ? { reason: rejectionReason.trim() } : {}),
-          ...(action === "approve" && adjusting ? { adjustment: { reason: reason.trim(), items: adjustmentItems } } : {})
+          reviewToken: document.review_token, confirmed,
+          ...(action === "review" && isReceipt && {
+            locations: document.items.map(item => ({ itemId: item.id, location: locationFor(item).trim() }))
+          }),
+          ...(action === "reject" && { reason: rejectionReason }),
+          ...(action === "review" && { checkReference, ...(!isReceipt && { reference: requestReference }) }),
+          ...(action === "approve" && !isReceipt && { receiver })
         })
       });
       await onDone(result.message);
     } catch (err) {
       setError(err.message);
-      // Fetch current status and stock after a concurrent approval or stock change.
       setVersion(value => value + 1);
     } finally {
       submitting.current = false;
       setBusy(false);
     }
   };
+
   const pending = document?.status === "PENDING";
+  const ready = document?.status === "READY";
+  const inProgress = pending || ready;
+  const isRequest = pending || (document?.status === "REJECTED" && !document.reviewed_at);
+  const title = isReceipt
+    ? (isRequest ? "Yêu cầu nhập kho" : "Phiếu nhập kho")
+    : (isRequest ? "Đề nghị xuất kho" : "Phiếu xuất kho BM.SX.01.05");
+  const action = pending ? "review" : "approve";
+  const canAct = pending ? isManager : ready && !isManager;
+  const actionLabel = pending ? "Xác nhận đã kiểm tra" : isReceipt ? "Ghi nhận nhập kho" : "Ghi nhận giao hàng";
+  const referenceLabel = "Số phiếu đề nghị BM.SX.01.02";
+  const checkLabel = isReceipt ? "Số biên bản kiểm tra đã ký" : "Số phiếu lĩnh vật tư BM.SX.01.06";
+  const confirmation = pending
+    ? isReceipt ? "Đã kiểm tra ý kiến của giám đốc, đối chiếu chứng từ và kết quả kiểm tra kỹ thuật. Vị trí đã chọn đáp ứng yêu cầu bảo quản của từng dòng hàng."
+      : "Phiếu đề nghị đã được duyệt, tồn kho đủ và phiếu xuất đã được lập."
+    : isReceipt ? "Đã sắp hàng đúng vị trí và nhập theo phiếu có đầy đủ chữ ký."
+      : "Người nhận đã kiểm tra quy cách, số lượng, chất lượng và ký nhận.";
+  const assigning = isReceipt && pending && isManager;
+  const missingLocation = assigning && document.items.some(item => !locationFor(item).trim());
+  const missingFields = pending ? missingLocation || !checkReference.trim() || (!isReceipt && !document?.reference_code && !requestReference.trim())
+    : !isReceipt && !receiver.trim();
 
   return <section className="panel document-detail" aria-busy={loading || busy}>
     <div className="panel-head detail-heading">
-      <div><h2>Chi tiết phiếu {isReceipt ? "nhập" : "xuất"}</h2><p>{document?.code || "Đang tải thông tin phiếu"}</p></div>
+      <div><h2>{title}</h2><p>{document?.code}</p></div>
       <div className="detail-controls">
         <button className="secondary" disabled={busy || loading} onClick={() => { setError(""); setVersion(value => value + 1); }}>Tải lại</button>
         <button className="secondary" disabled={busy} onClick={onBack}>Quay lại</button>
       </div>
     </div>
     {error && <div className="toast error" role="alert">{error}</div>}
-    {loading && <p role="status">Đang tải các dòng hàng và thông tin lô…</p>}
+    {loading && <p role="status">Đang tải chi tiết phiếu…</p>}
     {!loading && document && <>
       {document.validation_error && <p className="form-error" role="alert">{document.validation_error}</p>}
-      {document.rejection_reason && <p className="detail-info"><strong>Lý do từ chối: </strong>{document.rejection_reason}</p>}
       <dl className="document-meta">
-        <div><dt>Mã phiếu</dt><dd>{document.code}</dd></div>
-        <div><dt>Trạng thái</dt><dd><span className={`status ${document.status.toLowerCase()}`}>{statuses[document.status]}</span></dd></div>
+        <div><dt>Trạng thái</dt><dd><span className={`status ${document.status.toLowerCase()}`}>{documentStatuses[document.status]}</span></dd></div>
         <div><dt>Người lập</dt><dd>{document.creator_name}</dd></div>
         <div><dt>Ngày tạo</dt><dd>{date(document.created_at)}</dd></div>
-        <div><dt>{isReceipt ? "Nhà cung cấp" : "Bộ phận yêu cầu"}</dt><dd>{(isReceipt ? document.supplier : document.requested_by) || "—"}</dd></div>
-        {!isReceipt && <div><dt>Chính sách xuất</dt><dd>{document.strategy}</dd></div>}
-        {!pending && <><div><dt>Người xử lý</dt><dd>{document.approver_name || "—"}</dd></div><div><dt>Ngày xử lý</dt><dd>{date(document.approved_at)}</dd></div></>}
-        <div className="document-note"><dt>Ghi chú</dt><dd>{document.note || "Không có ghi chú"}</dd></div>
-        {document.adjustment && <>
-          <div><dt>Người điều chỉnh lô</dt><dd>{document.adjustment.adjusted_by_name}</dd></div>
-          <div><dt>Thời điểm điều chỉnh</dt><dd>{new Date(document.adjustment.adjusted_at).toLocaleString("vi-VN")}</dd></div>
-          <div className="document-note"><dt>Lý do điều chỉnh lô</dt><dd>{document.adjustment.reason}</dd></div>
+        {isReceipt ? <div><dt>Nguồn hàng và hồ sơ</dt><dd><SourceSummary product={document} /></dd></div>
+          : <div><dt>Bộ phận yêu cầu</dt><dd>{document.requested_by || "—"}</dd></div>}
+        {!isReceipt && document.reference_code && <div><dt>{referenceLabel}</dt><dd>{document.reference_code}</dd></div>}
+        {!isReceipt && <div><dt>Phương án xuất</dt><dd>{document.strategy === "AUTO" ? "Tự động theo sản phẩm" : document.strategy}</dd></div>}
+        {document.reviewed_at && <>
+          <div><dt>Kiểm tra bởi</dt><dd>{document.reviewer_name} · {date(document.reviewed_at)}</dd></div>
+          <div><dt>{checkLabel}</dt><dd>{isReceipt ? document.inspection_reference : document.issue_slip_reference}</dd></div>
         </>}
+        {document.approved_at && <div><dt>Người xử lý</dt><dd>{document.approver_name} · {date(document.approved_at)}</dd></div>}
+        {document.receiver_name && <div><dt>Người ký nhận</dt><dd>{document.receiver_name}</dd></div>}
+        {document.note && <div className="document-note"><dt>Ghi chú</dt><dd>{document.note}</dd></div>}
+        {document.rejection_reason && <div className="document-note"><dt>Lý do từ chối</dt><dd>{document.rejection_reason}</dd></div>}
+        {document.adjustment && <div className="document-note"><dt>Lý do điều chỉnh lô</dt><dd>{document.adjustment.reason} · {document.adjustment.adjusted_by_name}</dd></div>}
       </dl>
-      {!isReceipt && pending && <div className="detail-info">
-        Phân bổ lô dự kiến theo {document.strategy}, chỉ tính lô còn hàng và có hạn sử dụng từ hôm nay trở đi.
-        Hệ thống kiểm tra lại khi duyệt; nếu phân bổ thay đổi, bạn cần xem lại trước khi duyệt tiếp.
-      </div>}
-      {!isReceipt && pending && !document.can_approve && <div className="toast error" role="alert">Không đủ tồn kho khả dụng để duyệt phiếu. Kiểm tra số lượng còn thiếu ở từng dòng hàng.</div>}
-      {!isReceipt && pending && isManager && <div className="form-actions">
-        {adjusting
-          ? <button className="secondary" disabled={busy} onClick={() => { setAdjusting(false); setReason(""); }}>Hủy điều chỉnh, dùng lô đề xuất</button>
-          : <button className="secondary" disabled={busy || !document.can_approve} onClick={startAdjustment}>Điều chỉnh lô</button>}
-      </div>}
-      {adjusting && <div className="document-form">
-        <div className="form-grid"><label className="wide">Lý do điều chỉnh lô (bắt buộc)
-          <input value={reason} onChange={event => setReason(event.target.value)} required maxLength={1000} disabled={busy} placeholder="Ví dụ: khách hàng yêu cầu lô cụ thể" />
-        </label></div>
-        <p className="allocation-label">Nhập số lượng cho từng lô; để 0 nếu không xuất. Điều chỉnh và lý do được lưu khi phê duyệt.</p>
-      </div>}
+
+      {ready && isManager && <p className="detail-info">Đã kiểm tra. Thủ kho xác nhận giao nhận bằng tài khoản nhân viên kho.</p>}
+      {pending && !isManager && <p className="detail-info">Đang chờ quản lý kho kiểm tra chứng từ và xác nhận.</p>}
+      {isReceipt && pending && !document.director_filename && <p className="form-error">Yêu cầu cũ chưa có văn bản đồng ý nhập kho. Cần đối chiếu bản giấy trước khi xác nhận.</p>}
+      {isReceipt && document.status === "REJECTED" && <p className="detail-info">Nếu hàng không đạt, liên hệ bên giao để xử lý trước khi lập lại yêu cầu.</p>}
+      {isReceipt && pending && isManager && <p className="detail-info">
+        Kiểm tra sức chứa và điều kiện bảo quản trước khi chỉ định vị trí. Lô đã có giữ nguyên vị trí. Nếu có dòng không đáp ứng, từ chối toàn bộ phiếu và ghi lý do, không cần nhập vị trí.
+      </p>}
+      {!isReceipt && inProgress && <p className="detail-info">
+        {document.strategy === "FIFO" ? "Ưu tiên lượt nhập trước."
+          : "Sản phẩm có lô ghi hạn dùng được xuất theo FEFO, ưu tiên hạn gần nhất. Các lô cùng hạn hoặc không ghi hạn được xếp theo FIFO."}
+        {" "}Phương án dưới đây chưa giữ hàng. Hệ thống kiểm tra lại trước khi ghi sổ.
+      </p>}
+      {!isReceipt && inProgress && !document.can_approve && <p className="form-error" role="alert">Tồn khả dụng chưa đủ. Kiểm tra số thiếu và báo lại bộ phận yêu cầu trước khi xuất.</p>}
       <h3 className="detail-section-title">Các dòng hàng ({document.items.length})</h3>
       {isReceipt ? <div className="table-scroll"><table>
-        <thead><tr><th>Sản phẩm</th><th>Số lượng nhập</th><th>Đơn vị</th><th>Mã lô</th><th>Hạn sử dụng</th><th>Vị trí</th></tr></thead>
+        <thead><tr><th>Sản phẩm</th><th>Số lượng nhập</th><th>Mã lô</th><th>Hạn sử dụng</th><th>Vị trí</th><th>Yêu cầu bảo quản</th></tr></thead>
         <tbody>{document.items.map(item => <tr key={item.id}>
           <td><strong>{item.product_name}</strong><small className="inline-small">{item.sku}</small></td>
-          <td className="strong-number">{number(item.quantity)}</td><td>{cleanText(item.unit)}</td>
-          <td><code>{item.batch_code}</code></td><td>{date(item.expiry_date)}</td><td>{item.location}</td>
+          <td>{number(item.quantity)} {cleanText(item.unit)}</td>
+          <td><code>{item.batch_code}</code></td><td>{date(item.expiry_date)}</td>
+          <td>{assigning ? (item.existing_location
+            ? <><strong>{item.existing_location}</strong><small className="inline-small">Vị trí lô hiện có</small></>
+            : <input className="receipt-location" aria-label={`Vị trí ${item.sku} lô ${item.batch_code}`}
+                required maxLength={80} disabled={busy} value={locationFor(item)} placeholder="Nhập vị trí"
+                onChange={e => {
+                  const value = e.target.value;
+                  setLocations(prev => ({ ...prev, [item.location_group ?? item.id]: value }));
+                  setConfirmed(false);
+                }} />)
+            : pending ? "Chờ quản lý chỉ định" : item.location || "Chưa chỉ định"}</td>
+          <td><StorageSummary product={item} /></td>
         </tr>)}</tbody>
-      </table></div> : <div className="issue-detail-items">{document.items.map((item, index) => <article className="issue-detail-item" key={item.id}>
-        <h4>{index + 1}. {item.sku} — {item.product_name}</h4>
+      </table></div> : <div className="issue-detail-items">{document.items.map(item => <article className="issue-detail-item" key={item.id}>
+        <h4>{item.sku} · {item.product_name}</h4>
+        {item.allocation_method && <p className="allocation-rule">
+          {inProgress ? "Đề xuất" : "Đã xuất"} · {item.allocation_method === "FEFO" ? "FEFO – Hết hạn trước, xuất trước" : "FIFO – Nhập trước, xuất trước"}
+        </p>}
         <div className="line-quantities">
-          <span>Yêu cầu: <strong>{number(item.quantity)} {cleanText(item.unit)}</strong></span>
-          {pending && <><span>Khả dụng cho dòng này: <strong>{number(item.available_quantity)}</strong></span>
-            <span className={item.shortage_quantity > 0 ? "shortage" : ""}>Còn thiếu: <strong>{number(item.shortage_quantity)}</strong></span></>}
+          <span>Yêu cầu <strong>{number(item.quantity)} {cleanText(item.unit)}</strong></span>
+          {inProgress && <><span>Khả dụng <strong>{number(item.available_quantity)}</strong></span>
+            <span className={item.shortage_quantity > 0 ? "shortage" : ""}>Còn thiếu <strong>{number(item.shortage_quantity)}</strong></span></>}
         </div>
-        <p className="allocation-label">{adjusting ? `Đã chọn: ${number(selectedTotal(item))} / ${number(item.quantity)} ${cleanText(item.unit)}` : pending ? `Lô đề xuất theo ${document.strategy}` : document.status === "APPROVED" ? "Lô đã xuất" : "Phiếu đã từ chối, không xuất hàng"}</p>
-        {(adjusting ? item.available_batches : item.allocations).length ? <div className="table-scroll"><table>
-          <thead><tr><th>Mã lô</th>{adjusting && <th>Tồn khả dụng</th>}<th>Số lượng xuất</th><th>Đơn vị</th><th>Hạn sử dụng</th><th>Ngày nhập</th><th>Vị trí</th></tr></thead>
-          <tbody>{(adjusting ? item.available_batches : item.allocations).map(allocation => <tr key={allocation.batch_id}>
-            <td><code>{allocation.batch_code}</code></td>
-            {adjusting && <td>{number(allocation.quantity)}</td>}
-            <td className="strong-number">{adjusting ? <input type="number" min="0" max={allocation.quantity} step="0.01" disabled={busy}
-              aria-label={`Số lượng xuất ${item.sku} dòng ${index + 1} lô ${allocation.batch_code}`}
-              value={selections[item.id]?.[allocation.batch_id] ?? 0}
-              onChange={event => setSelections(values => ({ ...values, [item.id]: { ...values[item.id], [allocation.batch_id]: event.target.value } }))} /> : number(allocation.quantity)}</td><td>{cleanText(item.unit)}</td>
-            <td>{date(allocation.expiry_date)}</td><td>{date(allocation.received_at)}</td><td>{allocation.location}</td>
+        {item.allocations.length > 0 && <div className="table-scroll"><table>
+          <thead><tr><th>Mã lô</th><th>Lượt nhập</th><th>Ngày nhập</th><th>Vị trí</th><th>Hạn sử dụng</th><th>{inProgress ? "Đề xuất lấy" : "Số lượng xuất"}</th></tr></thead>
+          <tbody>{item.allocations.map(allocation => <tr key={allocation.batch_id}>
+            <td><code>{allocation.batch_code}</code></td><td>#{allocation.batch_id}</td><td>{date(allocation.received_at)}</td>
+            <td>{allocation.location}</td><td>{date(allocation.expiry_date)}</td><td>{number(allocation.quantity)} {cleanText(item.unit)}</td>
           </tr>)}</tbody>
-        </table></div> : pending && <p>Không có lô khả dụng cho dòng hàng này.</p>}
+        </table></div>}
       </article>)}</div>}
-      {document.adjustment && <details className="detail-info">
-        <summary>Lô đề xuất trước khi điều chỉnh</summary>
-        {document.adjustment.suggested_allocations.map(item => <p key={item.item_id}>
-          <strong>{document.items.find(line => line.id === item.item_id)?.product_name}: </strong>
-          {item.allocations.map(allocation => `${allocation.batch_code}: ${number(allocation.quantity)}`).join("; ")}
-        </p>)}
-      </details>}
-      {adjusting && !adjustmentValid && <p className="detail-info" role="status">Nhập lý do và phân bổ đủ số lượng của từng dòng hàng. Tổng xuất từ mỗi lô không được vượt tồn khả dụng, kể cả khi sản phẩm xuất hiện ở nhiều dòng.</p>}
-      {pending && isManager && <div className="detail-decision">
-        <p>Kiểm tra các dòng hàng và thông tin lô trước khi quyết định. Phê duyệt sẽ cập nhật tồn kho ngay.</p>
-        <label>Lý do từ chối (bắt buộc khi từ chối)<textarea maxLength={1000} disabled={busy} value={rejectionReason} onChange={event => setRejectionReason(event.target.value)} rows={3} /></label>
-        <div className="approval-actions">
-          <button className="secondary danger" disabled={busy || !rejectionReason.trim()} onClick={() => decide("reject")}>Từ chối</button>
-          <button className="primary" disabled={busy || !adjustmentValid || !document.can_approve || !document.items.length} onClick={() => decide("approve")}>{busy ? "Đang xử lý…" : "Phê duyệt"}</button>
+
+      {document.history?.length > 0 && <section className="document-log">
+        <h3 className="detail-section-title">Lịch sử xử lý phiếu</h3>
+        <ol>{document.history.map(event => <li key={event.id}>
+          <strong>{event.previous_status ? documentStatuses[event.previous_status] + " → " : "Lập phiếu · "}{documentStatuses[event.new_status]}</strong>
+          <span>{event.actor_name} · {new Date(event.changed_at).toLocaleString("vi-VN")}</span>
+          {event.reason && <p>Lý do từ chối: {event.reason}</p>}
+        </li>)}</ol>
+      </section>}
+      {canAct && <div className="detail-decision">
+        <div className="form-grid">
+          {pending && !isReceipt && !document.reference_code && <label>{referenceLabel}<input required maxLength={100} disabled={busy} value={requestReference} onChange={e => setRequestReference(e.target.value)} /></label>}
+          {pending && <label>{checkLabel}<input required maxLength={100} disabled={busy} value={checkReference} onChange={e => setCheckReference(e.target.value)} /></label>}
+          {ready && !isReceipt && <label>Họ tên người ký nhận<input required maxLength={180} disabled={busy} value={receiver} onChange={e => setReceiver(e.target.value)} /></label>}
         </div>
+        {missingLocation && <p className="detail-info">Cần điền vị trí cho tất cả dòng hàng để xác nhận kiểm tra.</p>}
+        <label className="catalog-check"><input type="checkbox" checked={confirmed} disabled={busy || missingLocation} onChange={e => setConfirmed(e.target.checked)} />{confirmation}</label>
+        <button className="primary" disabled={busy || !document.can_approve || !confirmed || missingFields} onClick={() => decide(action)}>{busy ? "Đang xử lý…" : actionLabel}</button>
       </div>}
-      {pending && !isManager && <p className="detail-info">Chỉ quản lý kho có quyền điều chỉnh lô, phê duyệt hoặc từ chối phiếu.</p>}
+      {inProgress && isManager && <div className="detail-decision">
+        <label>Lý do từ chối<textarea maxLength={1000} disabled={busy} value={rejectionReason} onChange={e => setRejectionReason(e.target.value)} rows={2} /></label>
+        <button className="secondary danger" disabled={busy || !rejectionReason.trim()} onClick={() => decide("reject")}>Từ chối phiếu</button>
+      </div>}
     </>}
   </section>;
 }
